@@ -304,6 +304,7 @@
     <string name="pref_about_category">About</string>
     <string name="popup_blocked">Pop-up blocked: %1$s</string>
     <string name="popup_open">Open</string>
+    <string name="app_link_waiting">This page wants to open an app</string>
     <string name="popup_close">Close this window</string>
     <string name="private_tab_note">Private tab. Sites you sign into here stay apart from your normal tabs, and everything is wiped when you close the last private tab.</string>
     <string name="private_tab_note_old">Private tab. Cookies are off here, so sites can\'t keep you signed in. Update Android System WebView to sign in privately.</string>

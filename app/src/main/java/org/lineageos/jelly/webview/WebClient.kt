@@ -47,7 +47,7 @@ import org.lineageos.jelly.utils.AssetLoader
 import org.lineageos.jelly.utils.IntentUtils
 import org.lineageos.jelly.utils.UrlUtils
 import java.net.URISyntaxException
-import org.lineageos.jelly.torrent.allowMagnet
+import org.lineageos.jelly.torrent.startedByTap
 import org.lineageos.jelly.torrent.isMagnet
 
 internal class WebClient(
@@ -169,14 +169,27 @@ internal class WebClient(
         if (isMagnet(request.url.toString())) {
             // Started only by a tap (or a link that forwards to the magnet right after one), never by a page on its own
             val sinceTap = SystemClock.elapsedRealtime() - (view as WebViewExt).lastTapAt
-            if (allowMagnet(request.hasGesture(), request.isRedirect, sinceTap)) {
+            if (startedByTap(request.hasGesture(), request.isRedirect, sinceTap)) {
                 (context as? WebViewExtActivity)?.onTorrentLink(request.url.toString())
+            }
+            return true
+        }
+        val link = request.url.toString()
+        if (AppLinks.isAppLink(link)) {
+            // "Open in app" and the like: only from a tap, so a page can't throw you into an app (or the store)
+            val sinceTap = SystemClock.elapsedRealtime() - (view as WebViewExt).lastTapAt
+            if (startedByTap(request.hasGesture(), request.isRedirect, sinceTap)) {
+                openApp(view, link)
+            } else {
+                Snackbar.make(view, R.string.app_link_waiting, Snackbar.LENGTH_LONG)
+                    .setAction(R.string.popup_open) { openApp(view, link) }
+                    .show()
             }
             return true
         }
         if (request.isForMainFrame) {
             val webViewExt = view as WebViewExt
-            val url = request.url.toString()
+            val url = link
             // Pages that throw the tab to an ad: by script, by hijacking a tap,
             // or by a server redirect. Addresses typed or picked by the user
             // never come through here.
@@ -243,24 +256,10 @@ internal class WebClient(
         intent.addCategory(Intent.CATEGORY_BROWSABLE)
         intent.component = null
         intent.selector = null
-        val m = UrlUtils.ACCEPTED_URI_SCHEMA.matcher(url)
-        if (m.matches()) {
-            // If there only are browsers for this URL, handle it ourselves
-            intent = makeHandlerChooserIntent(context, intent, url) ?: return false
-        } else {
-            val packageName = intent.getPackage()
-            val resolveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.resolveActivity(intent, ResolveInfoFlags.of(0))
-            } else {
-                context.packageManager.resolveActivity(intent, 0)
-            }
-            if (packageName != null && resolveInfo == null) {
-                // Explicit intent, but app is not installed - try to redirect to Play Store
-                val storeUri = Uri.parse("market://search?q=pname:$packageName")
-                intent = Intent(Intent.ACTION_VIEW, storeUri)
-                    .addCategory(Intent.CATEGORY_BROWSABLE)
-            }
-        }
+        // Links for apps are opened by openApp; this is for web addresses an app may handle
+        if (!UrlUtils.ACCEPTED_URI_SCHEMA.matcher(url).matches()) return false
+        // If there only are browsers for this URL, handle it ourselves
+        intent = makeHandlerChooserIntent(context, intent, url) ?: return false
         try {
             context.startActivity(intent)
             return true
@@ -271,6 +270,48 @@ internal class WebClient(
             ).show()
         }
         return false
+    }
+
+    /**
+     * Opens the app a link is for. Android doesn't tell the browser which apps are installed,
+     * so it just tries; only when no app takes the link does it go to the site's own web
+     * page, or else the app's store page.
+     */
+    private fun openApp(view: WebView, url: String) {
+        val context = view.context
+        val intent = try {
+            Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+        } catch (e: URISyntaxException) {
+            null
+        }
+        if (intent != null) {
+            intent.addCategory(Intent.CATEGORY_BROWSABLE)
+            intent.component = null
+            intent.selector = null
+            if (tryStart(context, intent)) return
+        }
+        when (val next = AppLinks.whenNoApp(url)) {
+            is AppLinks.NoApp.Fallback -> view.loadUrl(next.url)
+            is AppLinks.NoApp.Store -> {
+                val store = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=${next.pkg}"))
+                    .addCategory(Intent.CATEGORY_BROWSABLE)
+                if (!tryStart(context, store)) {
+                    view.loadUrl("https://play.google.com/store/apps/details?id=${Uri.encode(next.pkg)}")
+                }
+            }
+            AppLinks.NoApp.Nothing -> Snackbar.make(
+                view, context.getString(R.string.error_no_activity_found), Snackbar.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun tryStart(context: Context, intent: Intent): Boolean = try {
+        context.startActivity(intent)
+        true
+    } catch (e: ActivityNotFoundException) {
+        false
+    } catch (e: SecurityException) {
+        false
     }
 
     @SuppressLint("QueryPermissionsNeeded")

@@ -45,9 +45,9 @@ class TorrentLinksTest {
 
     @Test
     fun a_magnet_needs_a_tap_or_a_redirect_right_after_one() {
-        assertTrue(allowMagnet(hasGesture = true, isRedirect = false, msSinceTap = Long.MAX_VALUE))
-        assertTrue(allowMagnet(hasGesture = false, isRedirect = true, msSinceTap = 2_000))
-        assertFalse(allowMagnet(hasGesture = false, isRedirect = true, msSinceTap = 60_000))
-        assertFalse(allowMagnet(hasGesture = false, isRedirect = false, msSinceTap = 0))
+        assertTrue(startedByTap(hasGesture = true, isRedirect = false, msSinceTap = Long.MAX_VALUE))
+        assertTrue(startedByTap(hasGesture = false, isRedirect = true, msSinceTap = 2_000))
+        assertFalse(startedByTap(hasGesture = false, isRedirect = true, msSinceTap = 60_000))
+        assertFalse(startedByTap(hasGesture = false, isRedirect = false, msSinceTap = 0))
     }
 }
