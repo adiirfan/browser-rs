@@ -103,9 +103,18 @@ public class MainActivity extends Activity {
     private static WebExtension geckoExtension;
 
     private static final class TabSession {
-        final long tabId;
+        volatile long tabId;
+        final long parentTabId;
+        final boolean isPopup;
         final GeckoSession session;
         final boolean incognito;
+        volatile boolean desktop;
+        final String openerUrl;
+        boolean checkedInitialBlock = false;
+        boolean hasCommittedPage = false;
+        boolean closeRequested = false;
+        boolean pendingPageStop = false;
+        int pendingProgress = -1;
         boolean canBack = false;
         boolean canForward = false;
         boolean fullscreen = false;
@@ -116,16 +125,27 @@ public class MainActivity extends Activity {
         WebExtension.Port contentPort = null;
         MediaSession mediaSession = null;
 
-        TabSession(long tabId, GeckoSession session, boolean incognito) {
+        TabSession(long tabId, GeckoSession session, boolean incognito, boolean desktop) {
+            this(tabId, -1L, false, session, incognito, desktop, "");
+        }
+
+        TabSession(long tabId, long parentTabId, boolean isPopup, GeckoSession session,
+                   boolean incognito, boolean desktop, String openerUrl) {
             this.tabId = tabId;
+            this.parentTabId = parentTabId;
+            this.isPopup = isPopup;
             this.session = session;
             this.incognito = incognito;
+            this.desktop = desktop;
+            this.openerUrl = openerUrl != null ? openerUrl : "";
         }
     }
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService netPool = Executors.newFixedThreadPool(4);
     private final Map<Long, TabSession> tabSessions = new HashMap<>();
+    private final Map<Long, TabSession> pendingPopups = new HashMap<>();
+    private long nextPopupToken = 1L;
     private final ConcurrentHashMap<Long, String> pageUrls = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, String> sniffedStreams = new ConcurrentHashMap<>();
 
@@ -733,7 +753,11 @@ public class MainActivity extends Activity {
         for (TabSession ts : tabSessions.values()) {
             try { ts.session.close(); } catch (Throwable ignored) {}
         }
+        for (TabSession ts : pendingPopups.values()) {
+            try { ts.session.close(); } catch (Throwable ignored) {}
+        }
         tabSessions.clear();
+        pendingPopups.clear();
         netPool.shutdownNow();
         super.onDestroy();
     }
@@ -815,7 +839,7 @@ public class MainActivity extends Activity {
                     .build();
 
             GeckoSession session = new GeckoSession(settings);
-            TabSession ts = new TabSession(tabId, session, incognito);
+            TabSession ts = new TabSession(tabId, session, incognito, desktop);
             configureSessionDelegates(ts);
             session.open(geckoRuntime);
 
@@ -836,6 +860,51 @@ public class MainActivity extends Activity {
                 loadUrlInSession(session, url);
             }
         });
+    }
+
+    public void onAttachPopupWebView(long tabId, long popupToken, boolean incognito, boolean desktop) {
+        main.post(() -> {
+            TabSession ts = pendingPopups.remove(popupToken);
+            if (ts == null || ts.closeRequested) {
+                if (ts != null) {
+                    try { ts.session.close(); } catch (Throwable ignored) {}
+                }
+                nativeCloseTab(tabId);
+                return;
+            }
+            ts.tabId = tabId;
+            ts.desktop = desktop;
+            tabSessions.put(tabId, ts);
+            if (tabId == activeTabId) {
+                attachActiveSession(ts);
+            }
+            if (ts.url != null && !ts.url.isEmpty()) {
+                pageUrls.put(tabId, ts.url);
+                nativePageStarted(tabId, ts.url);
+                maybeSniffMediaUrl(tabId, ts.url);
+            }
+            if (ts.pendingProgress >= 0) {
+                int p = ts.pendingProgress;
+                ts.pendingProgress = -1;
+                nativePageProgress(tabId, p);
+            }
+            if (ts.title != null && !ts.title.isEmpty()) {
+                nativePageTitle(tabId, ts.title);
+            }
+            if (ts.pendingPageStop) {
+                ts.pendingPageStop = false;
+                pushPageFinished(ts);
+            }
+        });
+    }
+
+    private void requestCloseTabSession(TabSession ts) {
+        if (ts.closeRequested) return;
+        ts.closeRequested = true;
+        long tid = ts.tabId;
+        if (tid > 0) {
+            nativeCloseTab(tid);
+        }
     }
 
     private void clearWebMediaSessionIfOwned(long tabId) {
@@ -950,6 +1019,7 @@ public class MainActivity extends Activity {
         main.post(() -> {
             TabSession ts = tabSessions.get(tabId);
             if (ts != null) {
+                ts.desktop = enabled;
                 GeckoSessionSettings s = ts.session.getSettings();
                 s.setUserAgentMode(enabled
                         ? GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
@@ -1692,7 +1762,6 @@ public class MainActivity extends Activity {
     // --- GeckoSession Delegates ---
 
     private void configureSessionDelegates(TabSession ts) {
-        long tabId = ts.tabId;
         GeckoSession session = ts.session;
 
         session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
@@ -1702,7 +1771,8 @@ public class MainActivity extends Activity {
                                          Boolean hasUserGesture) {
                 String u = nonNull(url);
                 ts.url = u;
-                pageUrls.put(tabId, u);
+                long tid = ts.tabId;
+                if (tid > 0) pageUrls.put(tid, u);
             }
 
             @Override
@@ -1718,17 +1788,26 @@ public class MainActivity extends Activity {
             @Override
             public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession s, LoadRequest req) {
                 if (req == null || req.uri == null) return GeckoResult.allow();
+                long tid = ts.tabId > 0 ? ts.tabId : ts.parentTabId;
                 String uriStr = req.uri;
                 Uri u = Uri.parse(uriStr);
                 String scheme = u.getScheme() != null ? u.getScheme().toLowerCase(Locale.ROOT) : "";
                 if (scheme.equals("magnet")) {
                     nativeNewIntentUrl(uriStr);
+                    if (ts.isPopup && !ts.hasCommittedPage) requestCloseTabSession(ts);
                     return GeckoResult.deny();
                 }
                 if (scheme.equals("http") || scheme.equals("https")) {
-                    String from = pageUrls.getOrDefault(tabId, "");
-                    if (nativeShouldBlockPage(tabId, uriStr, from)) {
+                    String from;
+                    if (ts.isPopup && !ts.checkedInitialBlock) {
+                        ts.checkedInitialBlock = true;
+                        from = ts.openerUrl;
+                    } else {
+                        from = tid > 0 ? pageUrls.getOrDefault(tid, "") : ts.openerUrl;
+                    }
+                    if (tid > 0 && nativeShouldBlockPage(tid, uriStr, from)) {
                         nativeToast("Blocked ad redirect");
+                        if (ts.isPopup && !ts.hasCommittedPage) requestCloseTabSession(ts);
                         return GeckoResult.deny();
                     }
                     return GeckoResult.allow();
@@ -1745,53 +1824,46 @@ public class MainActivity extends Activity {
                             : new Intent(Intent.ACTION_VIEW, u);
                     ext.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(ext);
+                    if (ts.isPopup && !ts.hasCommittedPage) requestCloseTabSession(ts);
                 } catch (Throwable ignored) {}
                 return GeckoResult.deny();
             }
 
             @Override
             public GeckoResult<GeckoSession> onNewSession(GeckoSession s, String uri) {
-                String from = pageUrls.getOrDefault(tabId, "");
+                long parentId = ts.tabId > 0 ? ts.tabId : activeTabId;
+                String from = parentId > 0 ? pageUrls.getOrDefault(parentId, "") : "";
                 if (uri != null && (uri.startsWith("http://") || uri.startsWith("https://"))) {
-                    if (!nativeShouldBlockPage(tabId, uri, from)) {
-                        nativeOpenChildTab(tabId, uri);
+                    if (parentId > 0 && nativeShouldBlockPage(parentId, uri, from)) {
+                        nativeToast("Blocked ad popup");
+                        return GeckoResult.fromValue(null);
                     }
-                    return GeckoResult.fromValue(null);
                 }
-                // Handle JS `const w = window.open(""); w.location = url;` popups (e.g. Google account switcher)
-                if (uri == null || uri.isEmpty() || uri.equals("about:blank")) {
-                    GeckoSessionSettings tempSettings = new GeckoSessionSettings.Builder()
-                            .usePrivateMode(ts.incognito)
-                            .allowJavascript(settingJs)
-                            .build();
-                    GeckoSession temp = new GeckoSession(tempSettings);
-                    final boolean[] handled = { false };
-                    temp.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
-                        @Override
-                        public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession ts2, LoadRequest r) {
-                            if (r != null && r.uri != null
-                                    && (r.uri.startsWith("http://") || r.uri.startsWith("https://"))) {
-                                if (!handled[0]) {
-                                    handled[0] = true;
-                                    if (!nativeShouldBlockPage(tabId, r.uri, from)) {
-                                        nativeOpenChildTab(tabId, r.uri);
-                                    }
-                                    main.post(() -> { try { temp.close(); } catch (Throwable ignored) {} });
-                                }
-                                return GeckoResult.deny();
-                            }
-                            return GeckoResult.allow();
-                        }
-                    });
-                    main.postDelayed(() -> {
-                        if (!handled[0]) {
-                            handled[0] = true;
-                            try { temp.close(); } catch (Throwable ignored) {}
-                        }
-                    }, 8000);
-                    return GeckoResult.fromValue(temp);
+                // Return a live unopened GeckoSession so Gecko preserves window.opener,
+                // postMessage(), BroadcastChannel, and window.close() for OAuth/SSO popups!
+                ensureGeckoRuntime();
+                GeckoSessionSettings popupSettings = new GeckoSessionSettings.Builder()
+                        .usePrivateMode(ts.incognito)
+                        .allowJavascript(settingJs)
+                        .useTrackingProtection(true)
+                        .suspendMediaWhenInactive(true)
+                        .userAgentMode(ts.desktop
+                                ? GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                                : GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+                        .viewportMode(ts.desktop
+                                ? GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                                : GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
+                        .build();
+                GeckoSession popupSession = new GeckoSession(popupSettings);
+                TabSession childTs = new TabSession(-1L, parentId, true, popupSession, ts.incognito, ts.desktop, from);
+                configureSessionDelegates(childTs);
+                if (geckoExtension != null) {
+                    attachSessionExtensionDelegate(childTs, geckoExtension);
                 }
-                return GeckoResult.fromValue(null);
+                long token = nextPopupToken++;
+                pendingPopups.put(token, childTs);
+                nativeOpenPopupTab(parentId, token);
+                return GeckoResult.fromValue(popupSession);
             }
         });
 
@@ -1799,30 +1871,53 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStart(GeckoSession s, String url) {
                 String u = nonNull(url);
+                if (ts.isPopup && !ts.checkedInitialBlock
+                        && (u.startsWith("http://") || u.startsWith("https://"))) {
+                    ts.checkedInitialBlock = true;
+                    long checkId = ts.tabId > 0 ? ts.tabId : ts.parentTabId;
+                    if (checkId > 0 && nativeShouldBlockPage(checkId, u, ts.openerUrl)) {
+                        s.stop();
+                        nativeToast("Blocked ad popup");
+                        requestCloseTabSession(ts);
+                        return;
+                    }
+                }
+                if (!u.isEmpty() && !u.equals("about:blank")) {
+                    ts.hasCommittedPage = true;
+                }
                 ts.url = u;
-                pageUrls.put(tabId, u);
-                sniffedStreams.remove(tabId);
-                clearWebMediaSessionIfOwned(tabId);
-                nativePageStarted(tabId, u);
-                maybeSniffMediaUrl(tabId, u);
+                long tid = ts.tabId;
+                if (tid > 0) {
+                    pageUrls.put(tid, u);
+                    sniffedStreams.remove(tid);
+                    clearWebMediaSessionIfOwned(tid);
+                    nativePageStarted(tid, u);
+                    maybeSniffMediaUrl(tid, u);
+                }
             }
 
             @Override
             public void onProgressChange(GeckoSession s, int progress) {
-                nativePageProgress(tabId, progress);
+                long tid = ts.tabId;
+                if (tid > 0) nativePageProgress(tid, progress);
+                else ts.pendingProgress = progress;
             }
 
             @Override
             public void onSecurityChange(GeckoSession s, SecurityInformation sec) {
                 ts.security = sec;
-                if (sec != null && sec.certificate != null && ts.url != null && !ts.url.isEmpty()) {
+                if (sec != null && sec.certificate != null && ts.url != null && !ts.url.isEmpty() && ts.tabId > 0) {
                     pushPageFinished(ts);
                 }
             }
 
             @Override
             public void onPageStop(GeckoSession s, boolean success) {
-                pushPageFinished(ts);
+                if (ts.tabId > 0) {
+                    pushPageFinished(ts);
+                } else {
+                    ts.pendingPageStop = true;
+                }
                 String hideCss = nativeHideCss(ts.url);
                 if (hideCss != null && !hideCss.isEmpty() && ts.contentPort != null) {
                     postToContent(ts.contentPort, "injectCss", "css", hideCss);
@@ -1834,7 +1929,13 @@ public class MainActivity extends Activity {
             @Override
             public void onTitleChange(GeckoSession s, String title) {
                 ts.title = nonNull(title);
-                nativePageTitle(tabId, ts.title);
+                long tid = ts.tabId;
+                if (tid > 0) nativePageTitle(tid, ts.title);
+            }
+
+            @Override
+            public void onCloseRequest(GeckoSession s) {
+                requestCloseTabSession(ts);
             }
 
             @Override
@@ -1864,14 +1965,15 @@ public class MainActivity extends Activity {
             @Override
             public void onFullScreen(GeckoSession s, boolean fullScreen) {
                 if (fullScreen) {
+                    long tid = ts.tabId > 0 ? ts.tabId : activeTabId;
                     ts.fullscreen = true;
                     geckoFullscreen = true;
-                    activeVideoTabId = tabId;
+                    activeVideoTabId = tid;
                     beginPlayerSessionOrientation();
                     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     setImmersiveFullscreen(true);
                     applyWebContainerLayout();
-                    nativeWebFullscreenEntered(tabId, ts.title, currentDeviceBrightness(), currentDeviceVolume());
+                    nativeWebFullscreenEntered(tid, ts.title, currentDeviceBrightness(), currentDeviceVolume());
                     Runnable coverAndState = () -> {
                         if (ts.fullscreen && ts.contentPort != null) {
                             try {
@@ -1889,7 +1991,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onCrash(GeckoSession s) {
-                Log.e(TAG, "GeckoSession content process crashed for tab " + tabId);
+                Log.e(TAG, "GeckoSession content process crashed for tab " + ts.tabId);
                 nativeToast("Page crashed — reloading");
                 s.reload();
             }
@@ -2093,6 +2195,8 @@ public class MainActivity extends Activity {
     private static native void nativeBack();
     private static native void nativeNewIntentUrl(String url);
     private static native void nativeOpenChildTab(long parentTabId, String url);
+    private static native void nativeOpenPopupTab(long parentTabId, long popupToken);
+    private static native void nativeCloseTab(long tabId);
     private static native void nativeAppBackground();
     private static native void nativeUrlTextChanged(String text);
     private static native void nativeUrlSubmitted(String text);
