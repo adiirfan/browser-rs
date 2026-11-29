@@ -1660,7 +1660,7 @@ public class MainActivity extends Activity {
                 String from = pageUrls.getOrDefault(tabId, "");
                 if (uri != null && (uri.startsWith("http://") || uri.startsWith("https://"))) {
                     if (!nativeShouldBlockPage(tabId, uri, from)) {
-                        nativeNewIntentUrl(uri);
+                        nativeOpenChildTab(tabId, uri);
                     }
                     return GeckoResult.fromValue(null);
                 }
@@ -1680,7 +1680,7 @@ public class MainActivity extends Activity {
                                 if (!handled[0]) {
                                     handled[0] = true;
                                     if (!nativeShouldBlockPage(tabId, r.uri, from)) {
-                                        nativeNewIntentUrl(r.uri);
+                                        nativeOpenChildTab(tabId, r.uri);
                                     }
                                     main.post(() -> { try { temp.close(); } catch (Throwable ignored) {} });
                                 }
@@ -1988,6 +1988,7 @@ public class MainActivity extends Activity {
     private static native void nativeTouch(int kind, float x, float y);
     private static native void nativeBack();
     private static native void nativeNewIntentUrl(String url);
+    private static native void nativeOpenChildTab(long parentTabId, String url);
     private static native void nativeAppBackground();
     private static native void nativeUrlTextChanged(String text);
     private static native void nativeUrlSubmitted(String text);

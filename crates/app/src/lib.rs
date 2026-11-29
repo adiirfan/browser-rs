@@ -61,6 +61,7 @@ enum Msg {
     Touch { kind: i32, x: f32, y: f32 },
     Back,
     NewIntentUrl(String),
+    OpenChildTab { parent_tab_id: u64, url: String },
     AppBackground,
     UrlTextChanged(String),
     UrlSubmitted(String),
@@ -306,6 +307,12 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 Msg::NewIntentUrl(url) => {
                     if !url.trim().is_empty() {
                         state.open_new_tab(url, false);
+                        dirty = true;
+                    }
+                }
+                Msg::OpenChildTab { parent_tab_id, url } => {
+                    if !url.trim().is_empty() {
+                        state.open_child_tab(parent_tab_id, url);
                         dirty = true;
                     }
                 }
@@ -1062,6 +1069,22 @@ pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeNewIntentUr
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
         send(Msg::NewIntentUrl(jstr(env, &url)));
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeOpenChildTab(
+    mut env: EnvUnowned<'_>,
+    _cls: JClass<'_>,
+    parent_tab_id: jlong,
+    url: JString<'_>,
+) {
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        send(Msg::OpenChildTab {
+            parent_tab_id: parent_tab_id as u64,
+            url: jstr(env, &url),
+        });
         Ok(())
     });
 }

@@ -43,7 +43,16 @@ final class Updater {
 
     static String myVersion(Context c) {
         try { return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName; }
-        catch (Exception e) { return "2.1.1"; }
+        catch (Exception e) { return "2.1.2"; }
+    }
+
+    private static boolean isGeckoBuild() {
+        try {
+            Class.forName("org.mozilla.geckoview.GeckoView");
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static void onTap(Activity a, Listener l) {
@@ -80,13 +89,22 @@ final class Updater {
                     if (version.isEmpty() || !Character.isDigit(version.charAt(0))) continue;
                     JSONArray assets = release.optJSONArray("assets");
                     if (assets != null) {
+                        boolean wantGecko = isGeckoBuild();
+                        String fallbackUrl = null;
                         for (int i = 0; i < assets.length(); i++) {
                             JSONObject asset = assets.getJSONObject(i);
-                            if (asset.optString("name", "").endsWith(".apk")) {
-                                url = asset.optString("browser_download_url", null);
+                            String name = asset.optString("name", "").toLowerCase(java.util.Locale.ROOT);
+                            if (!name.endsWith(".apk")) continue;
+                            String dl = asset.optString("browser_download_url", null);
+                            if (dl == null) continue;
+                            if (fallbackUrl == null) fallbackUrl = dl;
+                            boolean isGeckoAsset = name.contains("gecko");
+                            if (wantGecko == isGeckoAsset) {
+                                url = dl;
                                 break;
                             }
                         }
+                        if (url == null) url = fallbackUrl;
                     }
                     if (url != null) latest = version;
                 }

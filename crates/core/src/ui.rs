@@ -170,6 +170,7 @@ pub struct Tab {
     pub can_forward: bool,
     pub incognito: bool,
     pub desktop_mode: bool,
+    pub opener_tab_id: Option<u64>,
     pub blocked_count: u32,
     pub ssl: Option<SslInfo>,
     pub thumb_gen: u64,
@@ -466,6 +467,7 @@ impl BrowserState {
                     can_forward: false,
                     incognito: false,
                     desktop_mode: st.desktop_mode,
+                    opener_tab_id: None,
                     blocked_count: 0,
                     ssl: None,
                     thumb_gen: 0,
@@ -550,6 +552,7 @@ impl BrowserState {
     pub fn watch_active_in_holo_player(&mut self) {
         self.overlay = Overlay::None;
         let Some(tab) = self.active().cloned() else {
+            self.sync_webview_layout();
             self.toast("No active page");
             return;
         };
@@ -567,6 +570,7 @@ impl BrowserState {
             }
         }
         if !(tab.url.starts_with("http://") || tab.url.starts_with("https://")) {
+            self.sync_webview_layout();
             self.toast("Open a video page first");
             return;
         }
@@ -911,6 +915,20 @@ impl BrowserState {
     }
 
     pub fn open_new_tab(&mut self, url: String, incognito: bool) {
+        self.open_new_tab_with_opener(url, incognito, None);
+    }
+
+    pub fn open_child_tab(&mut self, parent_tab_id: u64, url: String) {
+        let parent_incognito = self
+            .tabs
+            .iter()
+            .find(|t| t.id == parent_tab_id)
+            .map(|t| t.incognito)
+            .unwrap_or(false);
+        self.open_new_tab_with_opener(url, parent_incognito, Some(parent_tab_id));
+    }
+
+    pub fn open_new_tab_with_opener(&mut self, url: String, incognito: bool, opener_tab_id: Option<u64>) {
         if url.starts_with("magnet:") {
             self.start_magnet_torrent(url);
             return;
@@ -947,6 +965,7 @@ impl BrowserState {
             can_forward: false,
             incognito,
             desktop_mode: desktop,
+            opener_tab_id,
             blocked_count: 0,
             ssl: None,
             thumb_gen: 0,
@@ -1542,10 +1561,21 @@ impl BrowserState {
             self.exit_special_bottom_mode();
             return;
         }
-        if let Some(tab) = self.active() {
+        if let Some(tab) = self.active().cloned() {
             if tab.can_back {
                 self.cmds.push(AppCmd::GoBack(tab.id));
                 return;
+            }
+            if let Some(opener_id) = tab.opener_tab_id {
+                if self.tabs.iter().any(|t| t.id == opener_id && t.id != tab.id) {
+                    let cur_idx = self.active_tab;
+                    let removed = self.tabs.remove(cur_idx);
+                    self.cmds.push(AppCmd::CloseWebView { tab_id: removed.id });
+                    if let Some(opener_idx) = self.tabs.iter().position(|t| t.id == opener_id) {
+                        self.switch_to_tab(opener_idx);
+                        return;
+                    }
+                }
             }
         }
         self.cmds.push(AppCmd::ExitApp);
@@ -2536,10 +2566,11 @@ impl BrowserState {
                     return;
                 }
                 let row = ((y - sheet_top - 48.0 * d) / (46.0 * d)).floor() as isize;
+                let opener_id = self.active().map(|t| t.id);
                 self.overlay = Overlay::None;
                 match row {
-                    0 => self.open_new_tab(url, false),
-                    1 => self.open_new_tab(url, true),
+                    0 => self.open_new_tab_with_opener(url, false, opener_id),
+                    1 => self.open_new_tab_with_opener(url, true, opener_id),
                     2 => {
                         self.sync_webview_layout();
                         self.cmds.push(AppCmd::CopyText(url));
@@ -2954,5 +2985,25 @@ mod tests {
         let tid = st.active().unwrap().id;
         st.on_sniffed_stream(tid, "https://cdn.example.com/master.m3u8".into());
         assert!(st.chrome_menu_items().contains(&ChromeMenuAction::WatchInHoloPlayer));
+    }
+
+    #[test]
+    fn back_on_child_tab_returns_to_origin_tab() {
+        let mut st = BrowserState::new(BrowserStore::default());
+        st.bootstrap_initial_tabs(Some("https://origin.example.com".into()));
+        let origin_id = st.active().unwrap().id;
+
+        st.open_child_tab(origin_id, "https://child.example.com".into());
+        assert_eq!(st.tabs.len(), 2);
+        assert_eq!(st.active().unwrap().url, "https://child.example.com");
+        assert_eq!(st.active().unwrap().opener_tab_id, Some(origin_id));
+        st.cmds.clear();
+
+        // Swipe back on child tab with can_back == false closes child and returns to origin
+        st.handle_back();
+        assert_eq!(st.tabs.len(), 1);
+        assert_eq!(st.active().unwrap().id, origin_id);
+        assert!(!st.cmds.iter().any(|c| matches!(c, AppCmd::ExitApp)));
+        assert!(st.cmds.iter().any(|c| matches!(c, AppCmd::SwitchWebView { tab_id } if *tab_id == origin_id)));
     }
 }
