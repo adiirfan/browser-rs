@@ -198,6 +198,7 @@ impl Tab {
 pub enum AppCmd {
     SyncWebViewLayout { visible: bool, interactive: bool, top_px: i32, bottom_px: i32 },
     CreateWebView { tab_id: u64, incognito: bool, desktop: bool, url: String },
+    AttachPopupWebView { tab_id: u64, popup_token: u64, incognito: bool, desktop: bool },
     SwitchWebView { tab_id: u64 },
     CloseWebView { tab_id: u64 },
     LoadUrl { tab_id: u64, url: String },
@@ -1036,6 +1037,52 @@ impl BrowserState {
         self.open_new_tab_with_opener(url, parent_incognito, Some(parent_tab_id));
     }
 
+    pub fn open_popup_tab(&mut self, parent_tab_id: u64, popup_token: u64) {
+        let (incognito, desktop) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == parent_tab_id)
+            .map(|t| (t.incognito, t.desktop_mode))
+            .unwrap_or((false, self.store.settings.desktop_default));
+        self.active_video = None;
+        let id = self.alloc_tab_id();
+        self.tabs.push(Tab {
+            id,
+            url: String::new(),
+            title: String::new(),
+            progress: 10,
+            loading: true,
+            loaded: true,
+            can_back: false,
+            can_forward: false,
+            incognito,
+            desktop_mode: desktop,
+            opener_tab_id: Some(parent_tab_id),
+            blocked_count: 0,
+            ssl: None,
+            thumb_gen: 0,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.screen = Screen::Browsing;
+        self.overlay = Overlay::None;
+        self.exit_special_bottom_mode();
+        self.cmds.push(AppCmd::AttachPopupWebView {
+            tab_id: id,
+            popup_token,
+            incognito,
+            desktop,
+        });
+        self.cmds.push(AppCmd::SwitchWebView { tab_id: id });
+        self.save_session_snapshot();
+        self.sync_webview_layout();
+    }
+
+    pub fn close_tab_by_id(&mut self, tab_id: u64) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.close_tab(idx);
+        }
+    }
+
     pub fn open_new_tab_with_opener(&mut self, url: String, incognito: bool, opener_tab_id: Option<u64>) {
         if url.starts_with("magnet:") {
             self.start_magnet_torrent(url);
@@ -1113,6 +1160,7 @@ impl BrowserState {
         if idx >= self.tabs.len() {
             return;
         }
+        let was_active = idx == self.active_tab;
         let removed = self.tabs.remove(idx);
         self.cmds.push(AppCmd::CloseWebView { tab_id: removed.id });
         if self.tabs.is_empty() {
@@ -1120,7 +1168,18 @@ impl BrowserState {
             self.open_new_tab(hp, false);
             return;
         }
-        if self.active_tab >= self.tabs.len() {
+        if was_active {
+            if let Some(opener_idx) = removed
+                .opener_tab_id
+                .and_then(|oid| self.tabs.iter().position(|t| t.id == oid))
+            {
+                self.active_tab = opener_idx;
+            } else if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+        } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
         let cur = self.active_tab;
@@ -3112,5 +3171,34 @@ mod tests {
         assert_eq!(st.active().unwrap().id, origin_id);
         assert!(!st.cmds.iter().any(|c| matches!(c, AppCmd::ExitApp)));
         assert!(st.cmds.iter().any(|c| matches!(c, AppCmd::SwitchWebView { tab_id } if *tab_id == origin_id)));
+    }
+
+    #[test]
+    fn popup_tab_inherits_mode_and_window_close_returns_to_opener() {
+        let mut st = BrowserState::new(BrowserStore::default());
+        st.bootstrap_initial_tabs(Some("https://claude.ai/login".into()));
+        let claude_id = st.active().unwrap().id;
+        // Open another unrelated tab in the middle to verify close returns to opener, not just last tab
+        st.open_new_tab("https://example.org".into(), false);
+        st.switch_to_tab(0);
+        assert_eq!(st.active().unwrap().id, claude_id);
+        st.cmds.clear();
+
+        st.open_popup_tab(claude_id, 42);
+        let popup_id = st.active().unwrap().id;
+        assert_eq!(st.tabs.len(), 3);
+        assert_eq!(st.active().unwrap().opener_tab_id, Some(claude_id));
+        assert!(st.cmds.iter().any(|c| matches!(
+            c,
+            AppCmd::AttachPopupWebView { tab_id, popup_token: 42, .. } if *tab_id == popup_id
+        )));
+        st.cmds.clear();
+
+        // Simulate window.close() from OAuth callback
+        st.close_tab_by_id(popup_id);
+        assert_eq!(st.tabs.len(), 2);
+        assert_eq!(st.active().unwrap().id, claude_id);
+        assert!(st.cmds.iter().any(|c| matches!(c, AppCmd::CloseWebView { tab_id } if *tab_id == popup_id)));
+        assert!(st.cmds.iter().any(|c| matches!(c, AppCmd::SwitchWebView { tab_id } if *tab_id == claude_id)));
     }
 }

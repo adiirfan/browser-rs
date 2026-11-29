@@ -102,8 +102,38 @@ public class MainActivity extends Activity {
     private final ExecutorService netPool = Executors.newFixedThreadPool(4);
     private final Map<Long, WebView> webViews = new HashMap<>();
     private final Set<Long> incognitoTabs = new HashSet<>();
+    private final Map<Long, WebView> pendingPopups = new HashMap<>();
+    private final Map<Long, TabBinding> pendingPopupBindings = new HashMap<>();
+    private final Map<Long, TabBinding> tabBindings = new HashMap<>();
+    private final Map<Long, Long> popupOpenerTab = new HashMap<>();
+    private long nextPopupToken = 1L;
     private final ConcurrentHashMap<Long, String> pageUrls = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, String> sniffedStreams = new ConcurrentHashMap<>();
+
+    private static final class TabBinding {
+        volatile long tabId;
+        final long parentTabId;
+        final boolean isPopup;
+        final boolean incognito;
+        volatile boolean desktop;
+        final String openerUrl;
+        boolean checkedInitialBlock = false;
+        boolean hasCommittedPage = false;
+        boolean closeRequested = false;
+        String pendingStartedUrl = null;
+        String pendingTitle = null;
+        int pendingProgress = -1;
+        String pendingFinishedUrl = null;
+
+        TabBinding(long tabId, long parentTabId, boolean isPopup, boolean incognito, boolean desktop, String openerUrl) {
+            this.tabId = tabId;
+            this.parentTabId = parentTabId;
+            this.isPopup = isPopup;
+            this.incognito = incognito;
+            this.desktop = desktop;
+            this.openerUrl = openerUrl != null ? openerUrl : "";
+        }
+    }
 
     private FrameLayout root;
     private TextureView glView;
@@ -464,7 +494,17 @@ public class MainActivity extends Activity {
             wv.stopLoading();
             wv.destroy();
         }
+        for (WebView wv : pendingPopups.values()) {
+            try {
+                wv.stopLoading();
+                wv.destroy();
+            } catch (Throwable ignored) {}
+        }
         webViews.clear();
+        pendingPopups.clear();
+        pendingPopupBindings.clear();
+        tabBindings.clear();
+        popupOpenerTab.clear();
         incognitoTabs.clear();
         wipeIncognitoProfile();
         netPool.shutdownNow();
@@ -560,8 +600,10 @@ public class MainActivity extends Activity {
             wv.setBackgroundColor(Color.parseColor("#0C0C0C"));
             wv.setLayoutParams(new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            configureWebView(wv, tabId, incognito, desktop);
+            TabBinding binding = new TabBinding(tabId, -1L, false, incognito, desktop, "");
+            configureWebView(wv, binding);
             webViews.put(tabId, wv);
+            tabBindings.put(tabId, binding);
             webContainer.addView(wv);
             boolean isAct = tabId == activeTabId;
             wv.setVisibility(isAct ? View.VISIBLE : View.GONE);
@@ -573,6 +615,67 @@ public class MainActivity extends Activity {
                 loadUrlWithHeaders(wv, url);
             }
         });
+    }
+
+    public void onAttachPopupWebView(long tabId, long popupToken, boolean incognito, boolean desktop) {
+        main.post(() -> {
+            WebView popupWv = pendingPopups.remove(popupToken);
+            TabBinding binding = pendingPopupBindings.remove(popupToken);
+            if (popupWv == null || binding == null || binding.closeRequested) {
+                if (popupWv != null) {
+                    try {
+                        popupWv.stopLoading();
+                        popupWv.destroy();
+                    } catch (Throwable ignored) {}
+                }
+                nativeCloseTab(tabId);
+                return;
+            }
+            binding.tabId = tabId;
+            binding.desktop = desktop;
+            webViews.put(tabId, popupWv);
+            tabBindings.put(tabId, binding);
+            if (incognito) {
+                incognitoTabs.add(tabId);
+            }
+            if (binding.parentTabId > 0) {
+                popupOpenerTab.put(tabId, binding.parentTabId);
+            }
+            webContainer.addView(popupWv);
+            boolean isAct = tabId == activeTabId;
+            popupWv.setVisibility(isAct ? View.VISIBLE : View.GONE);
+            if (binding.pendingStartedUrl != null) {
+                String u = binding.pendingStartedUrl;
+                binding.pendingStartedUrl = null;
+                pageUrls.put(tabId, u);
+                nativePageStarted(tabId, u);
+                maybeSniffMediaUrl(tabId, u);
+            }
+            if (binding.pendingProgress >= 0) {
+                int prog = binding.pendingProgress;
+                binding.pendingProgress = -1;
+                nativePageProgress(tabId, prog);
+            }
+            if (binding.pendingTitle != null) {
+                String t = binding.pendingTitle;
+                binding.pendingTitle = null;
+                nativePageTitle(tabId, t);
+            }
+            if (binding.pendingFinishedUrl != null) {
+                String finUrl = binding.pendingFinishedUrl;
+                binding.pendingFinishedUrl = null;
+                reportPageFinished(popupWv, tabId, finUrl);
+            }
+        });
+    }
+
+    private void requestCloseBinding(TabBinding binding) {
+        if (binding.closeRequested) return;
+        binding.closeRequested = true;
+        long tid = binding.tabId;
+        if (tid > 0) {
+            nativeCloseTab(tid);
+        }
     }
 
     private void clearWebMediaSessionIfOwned(long tabId) {
@@ -588,10 +691,15 @@ public class MainActivity extends Activity {
             if (mediaSessionTabId >= 0 && mediaSessionTabId != tabId) {
                 clearWebMediaSessionIfOwned(mediaSessionTabId);
             }
+            // Keep the opener tab resumed while its popup child is active so window.opener.postMessage
+            // and OAuth SSO callbacks complete without stalling.
+            Long openerOfActive = popupOpenerTab.get(tabId);
             for (Map.Entry<Long, WebView> e : webViews.entrySet()) {
-                boolean isAct = e.getKey() == tabId;
+                long id = e.getKey();
+                boolean isAct = id == tabId;
+                boolean keepResumed = isAct || (openerOfActive != null && id == openerOfActive);
                 e.getValue().setVisibility(isAct ? View.VISIBLE : View.GONE);
-                if (isAct) e.getValue().onResume();
+                if (keepResumed) e.getValue().onResume();
                 else e.getValue().onPause();
             }
         });
@@ -601,6 +709,9 @@ public class MainActivity extends Activity {
         main.post(() -> {
             clearWebMediaSessionIfOwned(tabId);
             WebView wv = webViews.remove(tabId);
+            tabBindings.remove(tabId);
+            popupOpenerTab.remove(tabId);
+            popupOpenerTab.values().removeIf(parentId -> parentId != null && parentId == tabId);
             boolean wasIncognito = incognitoTabs.remove(tabId);
             pageUrls.remove(tabId);
             sniffedStreams.remove(tabId);
@@ -669,6 +780,8 @@ public class MainActivity extends Activity {
 
     public void onSetDesktopMode(long tabId, boolean enabled) {
         main.post(() -> {
+            TabBinding b = tabBindings.get(tabId);
+            if (b != null) b.desktop = enabled;
             WebView wv = webViews.get(tabId);
             if (wv != null) {
                 applyDesktopSetting(wv.getSettings(), enabled);
@@ -1390,7 +1503,49 @@ public class MainActivity extends Activity {
 
     // --- WebView Setup ---
 
-    private void configureWebView(WebView wv, long tabId, boolean incognito, boolean desktop) {
+    private void reportPageFinished(WebView view, long tid, String url) {
+        String u = url != null ? url : "";
+        pageUrls.put(tid, u);
+        String title = view.getTitle() != null ? view.getTitle() : "";
+        String host = "";
+        try {
+            Uri parsed = Uri.parse(u);
+            if (parsed.getHost() != null) host = parsed.getHost();
+        } catch (Throwable ignored) {}
+        boolean isHttps = u.startsWith("https://");
+        String toCn = "", toO = "", byCn = "", byO = "", fromD = "", untilD = "";
+        SslCertificate cert = view.getCertificate();
+        if (cert != null) {
+            SslCertificate.DName to = cert.getIssuedTo();
+            SslCertificate.DName by = cert.getIssuedBy();
+            if (to != null) {
+                toCn = nonNull(to.getCName());
+                toO = nonNull(to.getOName());
+            }
+            if (by != null) {
+                byCn = nonNull(by.getCName());
+                byO = nonNull(by.getOName());
+            }
+            SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+            Date d1 = cert.getValidNotBeforeDate();
+            Date d2 = cert.getValidNotAfterDate();
+            if (d1 != null) fromD = fmt.format(d1);
+            if (d2 != null) untilD = fmt.format(d2);
+        }
+        nativePageFinished(tid, u, title, view.canGoBack(), view.canGoForward(),
+                host, isHttps, toCn, toO, byCn, byO, fromD, untilD);
+        String hideCss = nativeHideCss(u);
+        if (hideCss != null && !hideCss.isEmpty()) {
+            injectCss(view, hideCss);
+        }
+        String msJs = loadAssetJs("MediaSessionAPI.js");
+        if (!msJs.isEmpty()) view.evaluateJavascript(msJs, null);
+        String vJs = loadAssetJs("video.js");
+        if (!vJs.isEmpty()) view.evaluateJavascript(vJs, null);
+    }
+
+    private void configureWebView(WebView wv, TabBinding binding) {
+        final boolean incognito = binding.incognito;
         boolean hasIsolatedProfile = incognito && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
         WebSettings ws = wv.getSettings();
         ws.setJavaScriptEnabled(settingJs);
@@ -1412,7 +1567,7 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) {
             ws.setAlgorithmicDarkeningAllowed(settingForceDark);
         }
-        applyDesktopSetting(ws, desktop);
+        applyDesktopSetting(ws, binding.desktop);
 
         CookieManager cm = cookieManagerFor(wv, incognito);
         cm.setAcceptCookie(true);
@@ -1429,7 +1584,8 @@ public class MainActivity extends Activity {
             @JavascriptInterface
             public void postMessage(String json) {
                 if (json == null || json.isEmpty()) return;
-                if (tabId != activeTabId || (embeddedPlayer != null && embeddedPlayer.isActive())) return;
+                long tabId = binding.tabId;
+                if (tabId <= 0 || tabId != activeTabId || (embeddedPlayer != null && embeddedPlayer.isActive())) return;
                 try {
                     JSONObject o = new JSONObject(json);
                     if (!"state".equals(o.optString("type"))) return;
@@ -1517,32 +1673,48 @@ public class MainActivity extends Activity {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
                 if (req == null || req.getUrl() == null || req.isForMainFrame()) return null;
+                long tid = binding.tabId > 0 ? binding.tabId : binding.parentTabId;
                 String reqUrl = req.getUrl().toString();
-                String pgUrl = pageUrls.getOrDefault(tabId, "");
+                String pgUrl = tid > 0 ? pageUrls.getOrDefault(tid, "") : binding.openerUrl;
                 Map<String, String> hdrs = req.getRequestHeaders();
                 String accept = hdrs != null ? hdrs.getOrDefault("Accept", "") : "";
-                if (nativeShouldBlock(tabId, reqUrl, pgUrl, accept)) {
+                if (tid > 0 && nativeShouldBlock(tid, reqUrl, pgUrl, accept)) {
                     return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", null,
                             new ByteArrayInputStream(new byte[0]));
                 }
-                maybeSniffMediaUrl(tabId, reqUrl);
+                if (binding.tabId > 0) {
+                    maybeSniffMediaUrl(binding.tabId, reqUrl);
+                }
                 return null;
             }
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 if (req == null || req.getUrl() == null) return false;
+                long tid = binding.tabId > 0 ? binding.tabId : binding.parentTabId;
                 Uri u = req.getUrl();
                 String s = u.toString();
                 String scheme = u.getScheme() != null ? u.getScheme().toLowerCase(Locale.ROOT) : "";
                 if (scheme.equals("magnet")) {
                     nativeNewIntentUrl(s);
+                    if (binding.isPopup && !binding.hasCommittedPage) {
+                        requestCloseBinding(binding);
+                    }
                     return true;
                 }
                 if (scheme.equals("http") || scheme.equals("https")) {
-                    String from = pageUrls.getOrDefault(tabId, "");
-                    if (nativeShouldBlockPage(tabId, s, from)) {
+                    String from;
+                    if (binding.isPopup && !binding.checkedInitialBlock) {
+                        binding.checkedInitialBlock = true;
+                        from = binding.openerUrl;
+                    } else {
+                        from = tid > 0 ? pageUrls.getOrDefault(tid, "") : binding.openerUrl;
+                    }
+                    if (tid > 0 && nativeShouldBlockPage(tid, s, from)) {
                         nativeToast("Blocked ad redirect");
+                        if (binding.isPopup && !binding.hasCommittedPage) {
+                            requestCloseBinding(binding);
+                        }
                         return true;
                     }
                     return false;
@@ -1554,6 +1726,9 @@ public class MainActivity extends Activity {
                             : new Intent(Intent.ACTION_VIEW, u);
                     ext.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(ext);
+                    if (binding.isPopup && !binding.hasCommittedPage) {
+                        requestCloseBinding(binding);
+                    }
                     return true;
                 } catch (Throwable ignored) {
                     return true;
@@ -1563,65 +1738,58 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 String u = url != null ? url : "";
-                pageUrls.put(tabId, u);
-                sniffedStreams.remove(tabId);
-                clearWebMediaSessionIfOwned(tabId);
-                nativePageStarted(tabId, u);
-                maybeSniffMediaUrl(tabId, u);
+                if (binding.isPopup && !binding.checkedInitialBlock
+                        && (u.startsWith("http://") || u.startsWith("https://"))) {
+                    binding.checkedInitialBlock = true;
+                    long checkId = binding.tabId > 0 ? binding.tabId : binding.parentTabId;
+                    if (checkId > 0 && nativeShouldBlockPage(checkId, u, binding.openerUrl)) {
+                        view.stopLoading();
+                        nativeToast("Blocked ad popup");
+                        requestCloseBinding(binding);
+                        return;
+                    }
+                }
+                if (!u.isEmpty() && !u.equals("about:blank")) {
+                    binding.hasCommittedPage = true;
+                }
+                long tid = binding.tabId;
+                if (tid > 0) {
+                    pageUrls.put(tid, u);
+                    sniffedStreams.remove(tid);
+                    clearWebMediaSessionIfOwned(tid);
+                    nativePageStarted(tid, u);
+                    maybeSniffMediaUrl(tid, u);
+                } else {
+                    binding.pendingStartedUrl = u;
+                }
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 String u = url != null ? url : "";
-                pageUrls.put(tabId, u);
-                String title = view.getTitle() != null ? view.getTitle() : "";
-                String host = "";
-                try {
-                    Uri parsed = Uri.parse(u);
-                    if (parsed.getHost() != null) host = parsed.getHost();
-                } catch (Throwable ignored) {}
-                boolean isHttps = u.startsWith("https://");
-                String toCn = "", toO = "", byCn = "", byO = "", fromD = "", untilD = "";
-                SslCertificate cert = view.getCertificate();
-                if (cert != null) {
-                    SslCertificate.DName to = cert.getIssuedTo();
-                    SslCertificate.DName by = cert.getIssuedBy();
-                    if (to != null) {
-                        toCn = nonNull(to.getCName());
-                        toO = nonNull(to.getOName());
-                    }
-                    if (by != null) {
-                        byCn = nonNull(by.getCName());
-                        byO = nonNull(by.getOName());
-                    }
-                    SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
-                    Date d1 = cert.getValidNotBeforeDate();
-                    Date d2 = cert.getValidNotAfterDate();
-                    if (d1 != null) fromD = fmt.format(d1);
-                    if (d2 != null) untilD = fmt.format(d2);
+                long tid = binding.tabId;
+                if (tid > 0) {
+                    reportPageFinished(view, tid, u);
+                } else {
+                    binding.pendingFinishedUrl = u;
                 }
-                nativePageFinished(tabId, u, title, view.canGoBack(), view.canGoForward(),
-                        host, isHttps, toCn, toO, byCn, byO, fromD, untilD);
-                String hideCss = nativeHideCss(u);
-                if (hideCss != null && !hideCss.isEmpty()) {
-                    injectCss(view, hideCss);
-                }
-                String msJs = loadAssetJs("MediaSessionAPI.js");
-                if (!msJs.isEmpty()) view.evaluateJavascript(msJs, null);
-                String vJs = loadAssetJs("video.js");
-                if (!vJs.isEmpty()) view.evaluateJavascript(vJs, null);
             }
         });
 
         wv.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
-                nativePageProgress(tabId, newProgress);
+                long tid = binding.tabId;
+                if (tid > 0) nativePageProgress(tid, newProgress);
+                else binding.pendingProgress = newProgress;
             }
 
             @Override
             public void onReceivedTitle(WebView view, String title) {
-                if (title != null) nativePageTitle(tabId, title);
+                if (title == null) return;
+                long tid = binding.tabId;
+                if (tid > 0) nativePageTitle(tid, title);
+                else binding.pendingTitle = title;
             }
 
             @Override
@@ -1629,65 +1797,34 @@ public class MainActivity extends Activity {
                 if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
                     return false;
                 }
-                String from = pageUrls.getOrDefault(tabId, "");
-                WebView tempWv = new WebView(MainActivity.this);
+                long parentId = binding.tabId > 0 ? binding.tabId : activeTabId;
+                String from = parentId > 0 ? pageUrls.getOrDefault(parentId, "") : "";
+                // Keep the actual WebView attached to WebViewTransport so window.opener,
+                // postMessage(), BroadcastChannel, and window.close() work for OAuth/SSO popups!
+                WebView popupWv = new WebView(MainActivity.this);
                 if (incognito) {
-                    applyIncognitoProfile(tempWv);
+                    applyIncognitoProfile(popupWv);
                 }
-                tempWv.getSettings().setJavaScriptEnabled(settingJs);
-                final boolean[] handled = { false };
-                Runnable cleanup = () -> {
-                    if (!handled[0]) {
-                        handled[0] = true;
-                        try {
-                            tempWv.stopLoading();
-                            tempWv.destroy();
-                        } catch (Throwable ignored) {}
-                    }
-                };
-                tempWv.setWebViewClient(new WebViewClient() {
-                    private boolean interceptPopupUrl(String targetUrl) {
-                        if (targetUrl == null || targetUrl.isEmpty() || targetUrl.equals("about:blank")) {
-                            return false;
-                        }
-                        if (!handled[0]) {
-                            handled[0] = true;
-                            main.removeCallbacks(cleanup);
-                            if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
-                                if (!nativeShouldBlockPage(tabId, targetUrl, from)) {
-                                    nativeOpenChildTab(tabId, targetUrl);
-                                }
-                            } else if (targetUrl.startsWith("magnet:")) {
-                                nativeNewIntentUrl(targetUrl);
-                            }
-                            main.post(() -> {
-                                try {
-                                    tempWv.stopLoading();
-                                    tempWv.destroy();
-                                } catch (Throwable ignored) {}
-                            });
-                        }
-                        return true;
-                    }
+                popupWv.setBackgroundColor(Color.parseColor("#0C0C0C"));
+                popupWv.setLayoutParams(new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                TabBinding childBinding = new TabBinding(-1L, parentId, true, incognito, binding.desktop, from);
+                configureWebView(popupWv, childBinding);
+                long token = nextPopupToken++;
+                pendingPopups.put(token, popupWv);
+                pendingPopupBindings.put(token, childBinding);
 
-                    @Override
-                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
-                        if (req != null && req.getUrl() != null) {
-                            return interceptPopupUrl(req.getUrl().toString());
-                        }
-                        return false;
-                    }
-
-                    @Override
-                    public void onPageStarted(WebView v, String url, Bitmap favicon) {
-                        interceptPopupUrl(url);
-                    }
-                });
-                main.postDelayed(cleanup, 8000);
                 WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
-                transport.setWebView(tempWv);
+                transport.setWebView(popupWv);
                 resultMsg.sendToTarget();
+
+                nativeOpenPopupTab(parentId, token);
                 return true;
+            }
+
+            @Override
+            public void onCloseWindow(WebView window) {
+                requestCloseBinding(binding);
             }
 
             @Override
@@ -1709,9 +1846,10 @@ public class MainActivity extends Activity {
                     callback.onCustomViewHidden();
                     return;
                 }
+                long tid = binding.tabId > 0 ? binding.tabId : activeTabId;
                 customFullscreenView = view;
                 customFullscreenCallback = callback;
-                activeVideoTabId = tabId;
+                activeVideoTabId = tid;
                 beginPlayerSessionOrientation();
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 setImmersiveFullscreen(true);
@@ -1721,7 +1859,7 @@ public class MainActivity extends Activity {
                 fullscreenContainer.setVisibility(View.VISIBLE);
                 webContainer.setVisibility(View.GONE);
                 String title = wv.getTitle() != null ? wv.getTitle() : "";
-                nativeWebFullscreenEntered(tabId, title, currentDeviceBrightness(), currentDeviceVolume());
+                nativeWebFullscreenEntered(tid, title, currentDeviceBrightness(), currentDeviceVolume());
                 String vJs = loadAssetJs("video.js");
                 String coverCall = (vJs.isEmpty() ? "" : (vJs + "\n"))
                         + "window.__jhVideo && (window.__jhVideo.handle({cmd:'coverFs'}), window.__jhVideo.handle({cmd:'state'}));";
@@ -1874,6 +2012,8 @@ public class MainActivity extends Activity {
     private static native void nativeBack();
     private static native void nativeNewIntentUrl(String url);
     private static native void nativeOpenChildTab(long parentTabId, String url);
+    private static native void nativeOpenPopupTab(long parentTabId, long popupToken);
+    private static native void nativeCloseTab(long tabId);
     private static native void nativeAppBackground();
     private static native void nativeUrlTextChanged(String text);
     private static native void nativeUrlSubmitted(String text);

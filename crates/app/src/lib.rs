@@ -62,6 +62,8 @@ enum Msg {
     Back,
     NewIntentUrl(String),
     OpenChildTab { parent_tab_id: u64, url: String },
+    OpenPopupTab { parent_tab_id: u64, popup_token: u64 },
+    CloseTabById(u64),
     AppBackground,
     UrlTextChanged(String),
     UrlSubmitted(String),
@@ -317,6 +319,14 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         state.open_child_tab(parent_tab_id, url);
                         dirty = true;
                     }
+                }
+                Msg::OpenPopupTab { parent_tab_id, popup_token } => {
+                    state.open_popup_tab(parent_tab_id, popup_token);
+                    dirty = true;
+                }
+                Msg::CloseTabById(tab_id) => {
+                    state.close_tab_by_id(tab_id);
+                    dirty = true;
                 }
                 Msg::AppBackground => {
                     state.save_session_snapshot();
@@ -677,6 +687,19 @@ fn dispatch_cmd(vm: &JavaVM, act: &Global<JObject<'static>>, cmd: AppCmd) {
                         JValue::Bool(incognito),
                         JValue::Bool(desktop),
                         JValue::Object(&jurl),
+                    ],
+                )?;
+            }
+            AppCmd::AttachPopupWebView { tab_id, popup_token, incognito, desktop } => {
+                env.call_method(
+                    obj,
+                    jni_str!("onAttachPopupWebView"),
+                    jni_sig!("(JJZZ)V"),
+                    &[
+                        JValue::Long(tab_id as i64),
+                        JValue::Long(popup_token as i64),
+                        JValue::Bool(incognito),
+                        JValue::Bool(desktop),
                     ],
                 )?;
             }
@@ -1103,6 +1126,28 @@ pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeOpenChildTa
         });
         Ok(())
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeOpenPopupTab(
+    _env: EnvUnowned<'_>,
+    _cls: JClass<'_>,
+    parent_tab_id: jlong,
+    popup_token: jlong,
+) {
+    send(Msg::OpenPopupTab {
+        parent_tab_id: parent_tab_id as u64,
+        popup_token: popup_token as u64,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeCloseTab(
+    _env: EnvUnowned<'_>,
+    _cls: JClass<'_>,
+    tab_id: jlong,
+) {
+    send(Msg::CloseTabById(tab_id as u64));
 }
 
 #[unsafe(no_mangle)]
