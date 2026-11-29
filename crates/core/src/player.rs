@@ -108,6 +108,9 @@ pub struct EmbeddedPlayer {
     pub last_tap: Option<(Instant, f32)>,
     pub feedback: Option<(String, Instant)>,
     pub return_to_downloads: bool,
+    /// When `Some(tab_id)`, the Rust GL HUD floats transparently over the live
+    /// WebView HTML5 fullscreen `<video>` (Samsung-Internet style, zero yt-dlp).
+    pub web_tab_id: Option<u64>,
 }
 
 impl Default for EmbeddedPlayer {
@@ -151,10 +154,12 @@ impl EmbeddedPlayer {
             last_tap: None,
             feedback: None,
             return_to_downloads: false,
+            web_tab_id: None,
         }
     }
 
     pub fn open(&mut self, title: String, source_url: String, page_url: String, start_ms: i64, from_downloads: bool) {
+        self.web_tab_id = None;
         self.title = if title.trim().is_empty() { "Holo Video".into() } else { title };
         self.source_url = source_url;
         self.page_url = page_url;
@@ -169,6 +174,35 @@ impl EmbeddedPlayer {
         self.queue_drawer_open = false;
         self.gesture = PlayerGesture::None;
         self.return_to_downloads = from_downloads;
+        self.show_hud();
+    }
+
+    pub fn open_web_fullscreen(
+        &mut self,
+        tab_id: u64,
+        title: String,
+        page_url: String,
+        playing: bool,
+        pos_ms: i64,
+        dur_ms: i64,
+        speed: f32,
+    ) {
+        self.web_tab_id = Some(tab_id);
+        self.title = if title.trim().is_empty() { "Holo Video".into() } else { title };
+        self.source_url.clear();
+        self.page_url = page_url;
+        self.loading = false;
+        self.error = None;
+        self.playing = playing;
+        self.completed = false;
+        self.pos_ms = pos_ms.max(0);
+        self.dur_ms = dur_ms.max(0);
+        self.speed = if speed > 0.1 { speed } else { 1.0 };
+        self.aspect = AspectMode::Fit;
+        self.locked = false;
+        self.queue_drawer_open = false;
+        self.gesture = PlayerGesture::None;
+        self.return_to_downloads = false;
         self.show_hud();
     }
 

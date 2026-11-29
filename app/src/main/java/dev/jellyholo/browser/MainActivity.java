@@ -169,7 +169,15 @@ public class MainActivity extends Activity {
         root.addView(webContainer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 2. Full-screen transparent Rust OpenGL ES 3.0 TextureView overlay
+        // 2. Fullscreen HTML5 video container sits UNDERNEATH the transparent Rust GL overlay
+        //    so our Rust OpenGL ES 3.0 Dark Holo video HUD floats cleanly over any site's live video!
+        fullscreenContainer = new FrameLayout(this);
+        fullscreenContainer.setBackgroundColor(Color.BLACK);
+        fullscreenContainer.setVisibility(View.GONE);
+        root.addView(fullscreenContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 3. Full-screen transparent Rust OpenGL ES 3.0 TextureView overlay
         glView = new TextureView(this) {
             @Override
             public boolean onTouchEvent(MotionEvent ev) {
@@ -177,7 +185,7 @@ public class MainActivity extends Activity {
                 if (act == MotionEvent.ACTION_DOWN) {
                     float y = ev.getY();
                     int h = root.getHeight();
-                    if (wvVisible && wvInteractive && y >= wvTopPx && y <= h - wvBottomPx) {
+                    if (customFullscreenView == null && wvVisible && wvInteractive && y >= wvTopPx && y <= h - wvBottomPx) {
                         passTouchToWebView = true;
                         return false;
                     }
@@ -264,13 +272,6 @@ public class MainActivity extends Activity {
         });
         root.addView(findInput);
 
-        // 5. Fullscreen HTML5 video container
-        fullscreenContainer = new FrameLayout(this);
-        fullscreenContainer.setBackgroundColor(Color.BLACK);
-        fullscreenContainer.setVisibility(View.GONE);
-        root.addView(fullscreenContainer, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
         setContentView(root);
 
         if (Build.VERSION.SDK_INT >= 33) {
@@ -342,11 +343,57 @@ public class MainActivity extends Activity {
     }
 
     private void handleBackPressed() {
-        if (customFullscreenView != null && customFullscreenCallback != null) {
-            customFullscreenCallback.onCustomViewHidden();
-            return;
-        }
         nativeBack();
+    }
+
+    private void setImmersiveFullscreen(boolean on) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController ctrl = getWindow().getInsetsController();
+            if (ctrl != null) {
+                if (on) {
+                    ctrl.hide(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                    ctrl.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                } else {
+                    ctrl.show(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                }
+            }
+        } else {
+            View decor = getWindow().getDecorView();
+            if (on) {
+                decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            } else {
+                decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+            }
+        }
+    }
+
+    public void onExitWebFullscreen(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null) {
+                wv.evaluateJavascript("window.__jhVideo && window.__jhVideo.handle({\"cmd\":\"exit\"});", null);
+            }
+            cleanupFullscreenView(false);
+        });
+    }
+
+    private void cleanupFullscreenView(boolean notifyNative) {
+        if (customFullscreenView == null && customFullscreenCallback == null) return;
+        fullscreenContainer.removeAllViews();
+        fullscreenContainer.setVisibility(View.GONE);
+        customFullscreenView = null;
+        WebChromeClient.CustomViewCallback cb = customFullscreenCallback;
+        customFullscreenCallback = null;
+        if (cb != null) {
+            try { cb.onCustomViewHidden(); } catch (Throwable ignored) {}
+        }
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setImmersiveFullscreen(false);
+        webContainer.setVisibility(wvVisible ? View.VISIBLE : View.GONE);
+        endPlayerSessionOrientation();
+        if (notifyNative) nativeWebFullscreenExited();
     }
 
     @Override
@@ -1522,38 +1569,39 @@ public class MainActivity extends Activity {
 
             @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
-                // If we sniffed a live .m3u8/.mp4 stream for this tab, hand off to embedded Holo Video player!
-                if (sniffedStreams.containsKey(tabId)) {
-                    try { callback.onCustomViewHidden(); } catch (Throwable ignored) {}
-                    nativeTryTakeoverFullscreen(tabId);
-                    return;
-                }
                 if (customFullscreenView != null) {
                     callback.onCustomViewHidden();
                     return;
                 }
                 customFullscreenView = view;
                 customFullscreenCallback = callback;
+                activeVideoTabId = tabId;
                 beginPlayerSessionOrientation();
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                setImmersiveFullscreen(true);
                 fullscreenContainer.removeAllViews();
                 fullscreenContainer.addView(view, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 fullscreenContainer.setVisibility(View.VISIBLE);
                 webContainer.setVisibility(View.GONE);
+                String title = wv.getTitle() != null ? wv.getTitle() : "";
+                nativeWebFullscreenEntered(tabId, title);
+                String vJs = loadAssetJs("video.js");
+                String coverCall = (vJs.isEmpty() ? "" : (vJs + "\n"))
+                        + "window.__jhVideo && (window.__jhVideo.handle({cmd:'coverFs'}), window.__jhVideo.handle({cmd:'state'}));";
+                wv.evaluateJavascript(coverCall, null);
+                main.postDelayed(() -> {
+                    if (customFullscreenView != null) {
+                        wv.evaluateJavascript(
+                                "window.__jhVideo && (window.__jhVideo.handle({cmd:'coverFs'}), window.__jhVideo.handle({cmd:'state'}));",
+                                null);
+                    }
+                }, 260);
             }
 
             @Override
             public void onHideCustomView() {
-                if (customFullscreenView == null) return;
-                fullscreenContainer.removeAllViews();
-                fullscreenContainer.setVisibility(View.GONE);
-                customFullscreenView = null;
-                if (customFullscreenCallback != null) {
-                    customFullscreenCallback.onCustomViewHidden();
-                    customFullscreenCallback = null;
-                }
-                webContainer.setVisibility(View.VISIBLE);
-                endPlayerSessionOrientation();
+                cleanupFullscreenView(true);
             }
         });
     }
@@ -1729,4 +1777,6 @@ public class MainActivity extends Activity {
             String pageUrl, String title, String streamUrl, String error);
     private static native void nativeSniffedStream(long tabId, String url);
     private static native void nativeTryTakeoverFullscreen(long tabId);
+    private static native void nativeWebFullscreenEntered(long tabId, String title);
+    private static native void nativeWebFullscreenExited();
 }

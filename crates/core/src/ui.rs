@@ -249,6 +249,7 @@ pub enum AppCmd {
     PlayerSetBrightness(f32),
     PlayerSetVolume(f32),
     PlayerToggleRotate,
+    ExitWebFullscreen(u64),
     SaveStore,
     ExitApp,
 }
@@ -551,35 +552,21 @@ impl BrowserState {
 
     pub fn watch_active_in_holo_player(&mut self) {
         self.overlay = Overlay::None;
+        self.sync_webview_layout();
         let Some(tab) = self.active().cloned() else {
-            self.sync_webview_layout();
             self.toast("No active page");
             return;
         };
-        // Only use active_video if it belongs to the CURRENT tab AND current page URL
-        if let Some(v) = self.active_video.clone() {
-            if v.tab_id == tab.id && !v.src_url.is_empty() {
-                self.cmds.push(AppCmd::VideoCmd { tab_id: tab.id, cmd_json: r#"{"cmd":"pause"}"#.into() });
-                let title = if v.title.trim().is_empty() {
-                    tab.display_title().to_string()
-                } else {
-                    v.title
-                };
-                self.open_embedded_player(title, v.src_url, tab.url, (v.time * 1000.0) as i64, false);
-                return;
-            }
-        }
         if !(tab.url.starts_with("http://") || tab.url.starts_with("https://")) {
-            self.sync_webview_layout();
             self.toast("Open a video page first");
             return;
         }
-        self.cmds.push(AppCmd::VideoCmd { tab_id: tab.id, cmd_json: r#"{"cmd":"pause"}"#.into() });
-        let title = tab.display_title().to_string();
-        self.player.open(title.clone(), String::new(), tab.url.clone(), 0, false);
-        self.screen = Screen::VideoPlayer;
-        self.sync_webview_layout();
-        self.cmds.push(AppCmd::YtDlpResolveStream { page_url: tab.url, title });
+        // Enter native HTML5 fullscreen directly inside WebView so our Rust GL HUD
+        // drives the live video without yt-dlp or Cloudflare impersonation issues.
+        self.cmds.push(AppCmd::VideoCmd {
+            tab_id: tab.id,
+            cmd_json: r#"{"cmd":"enter"}"#.into(),
+        });
     }
 
     pub fn open_embedded_player(&mut self, title: String, source_url: String, page_url: String, start_ms: i64, from_downloads: bool) {
@@ -667,7 +654,99 @@ impl BrowserState {
         self.player.playing = true;
         self.player.flash("Replaying");
         self.player.show_hud();
-        self.cmds.push(AppCmd::PlayerReplay);
+        if let Some(tid) = self.player.web_tab_id {
+            self.cmds.push(AppCmd::VideoCmd { tab_id: tid, cmd_json: r#"{"cmd":"replay"}"#.into() });
+        } else {
+            self.cmds.push(AppCmd::PlayerReplay);
+        }
+    }
+
+    fn emit_player_toggle(&mut self) {
+        if let Some(tid) = self.player.web_tab_id {
+            self.player.playing = !self.player.playing;
+            self.cmds.push(AppCmd::VideoCmd { tab_id: tid, cmd_json: r#"{"cmd":"toggle"}"#.into() });
+        } else {
+            self.cmds.push(AppCmd::PlayerTogglePlay);
+        }
+    }
+
+    fn emit_player_seek(&mut self, target_ms: i64) {
+        if let Some(tid) = self.player.web_tab_id {
+            let sec = (target_ms.max(0) as f64) / 1000.0;
+            self.cmds.push(AppCmd::VideoCmd {
+                tab_id: tid,
+                cmd_json: format!(r#"{{"cmd":"seekTo","t":{sec:.3}}}"#),
+            });
+        } else {
+            self.cmds.push(AppCmd::PlayerSeekTo(target_ms));
+        }
+    }
+
+    fn emit_player_skip(&mut self, delta_sec: i32) {
+        if let Some(tid) = self.player.web_tab_id {
+            if self.player.dur_ms > 0 {
+                let target = (self.player.pos_ms + (delta_sec as i64) * 1000).clamp(0, self.player.dur_ms);
+                self.player.pos_ms = target;
+            }
+            self.cmds.push(AppCmd::VideoCmd {
+                tab_id: tid,
+                cmd_json: format!(r#"{{"cmd":"seekBy","s":{delta_sec}}}"#),
+            });
+        } else {
+            let target = (self.player.pos_ms + (delta_sec as i64) * 1000).clamp(0, self.player.dur_ms.max(0));
+            self.player.pos_ms = target;
+            self.cmds.push(AppCmd::PlayerSeekTo(target));
+        }
+    }
+
+    fn emit_player_speed(&mut self, speed: f32) {
+        if let Some(tid) = self.player.web_tab_id {
+            self.cmds.push(AppCmd::VideoCmd {
+                tab_id: tid,
+                cmd_json: format!(r#"{{"cmd":"rate","v":{speed:.2}}}"#),
+            });
+        } else {
+            self.cmds.push(AppCmd::PlayerSetSpeed(speed));
+        }
+    }
+
+    pub fn on_web_fullscreen_entered(&mut self, tab_id: u64, fallback_title: String) {
+        self.close_url_edit();
+        self.overlay = Overlay::None;
+        let (title, page_url, playing, pos_ms, dur_ms, rate) = match &self.active_video {
+            Some(v) if v.tab_id == tab_id => (
+                if !v.title.trim().is_empty() { v.title.clone() } else { fallback_title },
+                v.page_url.clone(),
+                v.playing,
+                (v.time.max(0.0) * 1000.0) as i64,
+                if v.duration > 0.0 { (v.duration * 1000.0) as i64 } else { 0 },
+                v.rate,
+            ),
+            _ => {
+                let page_url = self.active().map(|t| t.url.clone()).unwrap_or_default();
+                let t = if !fallback_title.trim().is_empty() {
+                    fallback_title
+                } else {
+                    self.active().map(|t| t.display_title().to_string()).unwrap_or_default()
+                };
+                (t, page_url, true, 0, 0, 1.0)
+            }
+        };
+        self.player.queue.clear();
+        self.player.queue_index = 0;
+        self.player.queue_is_saved_playlist = false;
+        self.player.open_web_fullscreen(tab_id, title, page_url, playing, pos_ms, dur_ms, rate);
+        self.screen = Screen::VideoPlayer;
+        self.sync_webview_layout();
+    }
+
+    pub fn on_web_fullscreen_exited(&mut self) {
+        if self.screen == Screen::VideoPlayer && self.player.web_tab_id.is_some() {
+            self.player.web_tab_id = None;
+            self.player.queue_drawer_open = false;
+            self.screen = Screen::Browsing;
+            self.sync_webview_layout();
+        }
     }
 
     pub fn on_player_completed(&mut self) {
@@ -756,6 +835,13 @@ impl BrowserState {
         if self.screen != Screen::VideoPlayer {
             return;
         }
+        if let Some(tid) = self.player.web_tab_id.take() {
+            self.player.queue_drawer_open = false;
+            self.screen = Screen::Browsing;
+            self.cmds.push(AppCmd::ExitWebFullscreen(tid));
+            self.sync_webview_layout();
+            return;
+        }
         let to_dl = self.player.return_to_downloads;
         self.player.queue_drawer_open = false;
         self.cmds.push(AppCmd::PlayerClose);
@@ -830,6 +916,28 @@ impl BrowserState {
     }
 
     pub fn on_video_state(&mut self, vs: VideoState) {
+        if self.screen == Screen::VideoPlayer && self.player.web_tab_id == Some(vs.tab_id) {
+            if !vs.title.trim().is_empty() {
+                self.player.title = vs.title.clone();
+            }
+            if vs.duration > 0.0 {
+                self.player.dur_ms = (vs.duration * 1000.0) as i64;
+            }
+            if self.player.gesture != PlayerGesture::ScrubBar && self.player.gesture != PlayerGesture::HorizontalSeek {
+                self.player.pos_ms = (vs.time.max(0.0) * 1000.0) as i64;
+            }
+            if vs.rate > 0.1 {
+                self.player.speed = vs.rate;
+            }
+            self.player.playing = vs.playing;
+            self.player.loading = false;
+            self.player.error = None;
+            if vs.duration > 0.0 && !vs.playing && (vs.duration - vs.time).abs() < 0.6 {
+                self.player.completed = true;
+            } else if vs.playing {
+                self.player.completed = false;
+            }
+        }
         if self.active().is_some_and(|t| t.id == vs.tab_id) {
             self.active_video = Some(vs);
         }
@@ -1799,7 +1907,7 @@ impl BrowserState {
                     PlayerGesture::ScrubBar | PlayerGesture::HorizontalSeek => {
                         let target = self.player.gesture_seek_target;
                         self.player.gesture = PlayerGesture::None;
-                        self.cmds.push(AppCmd::PlayerSeekTo(target));
+                        self.emit_player_seek(target);
                         self.player.show_hud();
                         return;
                     }
@@ -1843,12 +1951,19 @@ impl BrowserState {
                         match slot {
                             0 => {
                                 let sp = self.player.next_speed();
-                                self.cmds.push(AppCmd::PlayerSetSpeed(sp));
+                                self.emit_player_speed(sp);
                             }
                             1 => {
                                 self.player.aspect = self.player.aspect.next();
                                 let lbl = self.player.aspect.label();
                                 self.player.flash(lbl);
+                                if let Some(tid) = self.player.web_tab_id {
+                                    let fill = matches!(self.player.aspect, crate::player::AspectMode::Fill);
+                                    self.cmds.push(AppCmd::VideoCmd {
+                                        tab_id: tid,
+                                        cmd_json: format!(r#"{{"cmd":"fit","fill":{fill}}}"#),
+                                    });
+                                }
                             }
                             2 => {
                                 self.player.repeat_mode = self.player.repeat_mode.next();
@@ -1881,24 +1996,20 @@ impl BrowserState {
                             if self.player.completed {
                                 self.player_replay();
                             } else {
-                                self.cmds.push(AppCmd::PlayerTogglePlay);
+                                self.emit_player_toggle();
                                 self.player.show_hud();
                             }
                             return;
                         } else if (x - (cx - seek_off)).abs() <= seek_rad {
-                            let target = (self.player.pos_ms - 10_000).max(0);
-                            self.player.pos_ms = target;
                             self.player.completed = false;
                             self.player.flash("-10s");
-                            self.cmds.push(AppCmd::PlayerSeekTo(target));
+                            self.emit_player_skip(-10);
                             self.player.show_hud();
                             return;
                         } else if (x - (cx + seek_off)).abs() <= seek_rad {
-                            let target = (self.player.pos_ms + 10_000).min(self.player.dur_ms.max(0));
-                            self.player.pos_ms = target;
                             self.player.completed = false;
                             self.player.flash("+10s");
-                            self.cmds.push(AppCmd::PlayerSeekTo(target));
+                            self.emit_player_skip(10);
                             self.player.show_hud();
                             return;
                         } else if has_queue && (x - (cx - 146.0 * d)).abs() <= 30.0 * d {
@@ -1917,18 +2028,14 @@ impl BrowserState {
                     if now.duration_since(prev_t) < Duration::from_millis(320) && (x - prev_x).abs() < 90.0 * d {
                         self.player.last_tap = None;
                         if x < w * 0.42 {
-                            let target = (self.player.pos_ms - 10_000).max(0);
-                            self.player.pos_ms = target;
                             self.player.completed = false;
                             self.player.flash("-10s");
-                            self.cmds.push(AppCmd::PlayerSeekTo(target));
+                            self.emit_player_skip(-10);
                             return;
                         } else if x > w * 0.58 {
-                            let target = (self.player.pos_ms + 10_000).min(self.player.dur_ms.max(0));
-                            self.player.pos_ms = target;
                             self.player.completed = false;
                             self.player.flash("+10s");
-                            self.cmds.push(AppCmd::PlayerSeekTo(target));
+                            self.emit_player_skip(10);
                             return;
                         }
                     }
