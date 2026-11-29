@@ -186,6 +186,8 @@ impl EmbeddedPlayer {
         pos_ms: i64,
         dur_ms: i64,
         speed: f32,
+        brightness: f32,
+        volume: f32,
     ) {
         self.web_tab_id = Some(tab_id);
         self.title = if title.trim().is_empty() { "Holo Video".into() } else { title };
@@ -198,6 +200,8 @@ impl EmbeddedPlayer {
         self.pos_ms = pos_ms.max(0);
         self.dur_ms = dur_ms.max(0);
         self.speed = if speed > 0.1 { speed } else { 1.0 };
+        self.brightness = brightness.clamp(0.02, 1.0);
+        self.volume = volume.clamp(0.0, 1.0);
         self.aspect = AspectMode::Fit;
         self.locked = false;
         self.queue_drawer_open = false;

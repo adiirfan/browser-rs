@@ -109,7 +109,7 @@ enum Msg {
     YtDlpStreamResolved { page_url: String, title: String, stream_url: String, error: String },
     SniffedStream { tab_id: u64, url: String },
     TryTakeoverFullscreen(u64),
-    WebFullscreenEntered { tab_id: u64, title: String },
+    WebFullscreenEntered { tab_id: u64, title: String, brightness: f32, volume: f32 },
     WebFullscreenExited,
 }
 
@@ -485,8 +485,8 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         dirty = true;
                     }
                 }
-                Msg::WebFullscreenEntered { tab_id, title } => {
-                    state.on_web_fullscreen_entered(tab_id, title);
+                Msg::WebFullscreenEntered { tab_id, title, brightness, volume } => {
+                    state.on_web_fullscreen_entered(tab_id, title, brightness, volume);
                     has_video_frame = false;
                     video_frame_pending = false;
                     dirty = true;
@@ -1671,11 +1671,15 @@ pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeWebFullscre
     _cls: JClass<'_>,
     tab_id: jlong,
     title: JString<'_>,
+    brightness: jfloat,
+    volume: jfloat,
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
         send(Msg::WebFullscreenEntered {
             tab_id: tab_id as u64,
             title: jstr(env, &title),
+            brightness,
+            volume,
         });
         Ok(())
     });

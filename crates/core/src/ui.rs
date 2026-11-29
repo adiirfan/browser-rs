@@ -710,7 +710,7 @@ impl BrowserState {
         }
     }
 
-    pub fn on_web_fullscreen_entered(&mut self, tab_id: u64, fallback_title: String) {
+    pub fn on_web_fullscreen_entered(&mut self, tab_id: u64, fallback_title: String, brightness: f32, volume: f32) {
         self.close_url_edit();
         self.overlay = Overlay::None;
         let (title, page_url, playing, pos_ms, dur_ms, rate) = match &self.active_video {
@@ -735,7 +735,7 @@ impl BrowserState {
         self.player.queue.clear();
         self.player.queue_index = 0;
         self.player.queue_is_saved_playlist = false;
-        self.player.open_web_fullscreen(tab_id, title, page_url, playing, pos_ms, dur_ms, rate);
+        self.player.open_web_fullscreen(tab_id, title, page_url, playing, pos_ms, dur_ms, rate, brightness, volume);
         self.screen = Screen::VideoPlayer;
         self.sync_webview_layout();
     }
@@ -1858,7 +1858,7 @@ impl BrowserState {
                         self.player.gesture = PlayerGesture::HorizontalSeek;
                         self.player.gesture_base_pos = self.player.pos_ms;
                         self.player.gesture_seek_target = self.player.pos_ms;
-                    } else if x < w * 0.5 {
+                    } else if self.player.gesture_start_x < w * 0.5 {
                         self.player.gesture = PlayerGesture::Brightness;
                         self.player.gesture_base_val = self.player.brightness;
                     } else {

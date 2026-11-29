@@ -369,6 +369,25 @@ public class MainActivity extends Activity {
         }
     }
 
+    private float currentDeviceBrightness() {
+        float cur = getWindow().getAttributes().screenBrightness;
+        if (cur >= 0f) return Math.max(0.02f, Math.min(1f, cur));
+        try {
+            int sys = android.provider.Settings.System.getInt(
+                    getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS);
+            return Math.max(0.02f, Math.min(1f, sys / 255f));
+        } catch (Throwable ignored) {
+            return 0.5f;
+        }
+    }
+
+    private float currentDeviceVolume() {
+        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return 0.5f;
+        int max = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        return Math.max(0f, Math.min(1f, am.getStreamVolume(AudioManager.STREAM_MUSIC) / (float) max));
+    }
+
     public void onExitWebFullscreen(long tabId) {
         main.post(() -> {
             WebView wv = webViews.get(tabId);
@@ -1585,7 +1604,7 @@ public class MainActivity extends Activity {
                 fullscreenContainer.setVisibility(View.VISIBLE);
                 webContainer.setVisibility(View.GONE);
                 String title = wv.getTitle() != null ? wv.getTitle() : "";
-                nativeWebFullscreenEntered(tabId, title);
+                nativeWebFullscreenEntered(tabId, title, currentDeviceBrightness(), currentDeviceVolume());
                 String vJs = loadAssetJs("video.js");
                 String coverCall = (vJs.isEmpty() ? "" : (vJs + "\n"))
                         + "window.__jhVideo && (window.__jhVideo.handle({cmd:'coverFs'}), window.__jhVideo.handle({cmd:'state'}));";
@@ -1777,6 +1796,6 @@ public class MainActivity extends Activity {
             String pageUrl, String title, String streamUrl, String error);
     private static native void nativeSniffedStream(long tabId, String url);
     private static native void nativeTryTakeoverFullscreen(long tabId);
-    private static native void nativeWebFullscreenEntered(long tabId, String title);
+    private static native void nativeWebFullscreenEntered(long tabId, String title, float brightness, float volume);
     private static native void nativeWebFullscreenExited();
 }
