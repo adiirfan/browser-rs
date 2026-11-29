@@ -221,7 +221,7 @@ class SettingsActivity : AppCompatActivity() {
                 TabUtils.openInNewTab(context, apkUrl)
                 return
             }
-            val name = release.apkName ?: "jelly-holo-${release.version}.apk"
+            val name = release.apkName ?: "browser-rs-${release.version}.apk"
             DownloadService.start(context, apkUrl, name, "application/vnd.android.package-archive", null, null, null)
             Toast.makeText(context, getString(R.string.update_downloading, release.version), Toast.LENGTH_LONG).show()
             startActivity(Intent(context, DownloadsActivity::class.java))

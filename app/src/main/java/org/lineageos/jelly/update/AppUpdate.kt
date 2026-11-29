@@ -13,7 +13,7 @@ import org.lineageos.jelly.ytdlp.isNewer
  * "Check for updates": the browser never checks on its own.
  */
 object AppUpdate {
-    const val LATEST = "https://api.github.com/repos/adiirfan/jelly-holo/releases/latest"
+    const val LATEST = "https://api.github.com/repos/adiirfan/browser-rs/releases/latest"
 
     data class Release(
         val version: String,

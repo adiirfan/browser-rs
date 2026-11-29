@@ -12,7 +12,7 @@ import java.io.IOException
 
 class AppUpdateTest {
     private fun release(tag: String, assets: String = APK) = """
-        {"tag_name": "$tag", "html_url": "https://github.com/adiirfan/jelly-holo/releases/tag/$tag",
+        {"tag_name": "$tag", "html_url": "https://github.com/adiirfan/browser-rs/releases/tag/$tag",
          "body": "## Fixes\r\n\r\n- **Open in app** buttons now open the app.\r\n- Typing fast no longer crashes.",
          "assets": [$assets]}
     """.trimIndent()
@@ -23,12 +23,12 @@ class AppUpdateTest {
     @Test
     fun a_newer_release_is_offered_with_its_app_file_and_page() {
         val result = AppUpdate.check("1.7", answering(release("v1.8")))
-        assertEquals(listOf("https://api.github.com/repos/adiirfan/jelly-holo/releases/latest"), asked)
+        assertEquals(listOf("https://api.github.com/repos/adiirfan/browser-rs/releases/latest"), asked)
         val r = (result as AppUpdate.Result.Available).release
         assertEquals("1.8", r.version)
-        assertEquals("https://github.com/adiirfan/jelly-holo/releases/download/v1.8/jelly-holo-1.8.apk", r.apkUrl)
-        assertEquals("jelly-holo-1.8.apk", r.apkName)
-        assertEquals("https://github.com/adiirfan/jelly-holo/releases/tag/v1.8", r.pageUrl)
+        assertEquals("https://github.com/adiirfan/browser-rs/releases/download/v1.8/browser-rs-1.8.apk", r.apkUrl)
+        assertEquals("browser-rs-1.8.apk", r.apkName)
+        assertEquals("https://github.com/adiirfan/browser-rs/releases/tag/v1.8", r.pageUrl)
     }
 
     @Test
@@ -47,7 +47,7 @@ class AppUpdateTest {
     fun a_release_without_an_app_file_still_offers_its_page() {
         val r = (AppUpdate.check("1.7", answering(release("v1.8", assets = ""))) as AppUpdate.Result.Available).release
         assertNull(r.apkUrl)
-        assertEquals("https://github.com/adiirfan/jelly-holo/releases/tag/v1.8", r.pageUrl)
+        assertEquals("https://github.com/adiirfan/browser-rs/releases/tag/v1.8", r.pageUrl)
     }
 
     @Test
@@ -63,7 +63,7 @@ class AppUpdateTest {
     }
 
     private companion object {
-        const val APK = """{"name": "jelly-holo-1.8.apk",
-            "browser_download_url": "https://github.com/adiirfan/jelly-holo/releases/download/v1.8/jelly-holo-1.8.apk"}"""
+        const val APK = """{"name": "browser-rs-1.8.apk",
+            "browser_download_url": "https://github.com/adiirfan/browser-rs/releases/download/v1.8/browser-rs-1.8.apk"}"""
     }
 }
