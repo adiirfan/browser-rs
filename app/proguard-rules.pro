@@ -2,3 +2,9 @@
 -keepclassmembers class dev.jellyholo.browser.** { *; }
 -keep class org.rustls.** { *; }
 -keepclassmembers class org.rustls.** { *; }
+-keep class org.mozilla.gecko.** { *; }
+-keep class org.mozilla.geckoview.** { *; }
+-keep class org.yaml.snakeyaml.** { *; }
+-dontwarn org.mozilla.gecko.**
+-dontwarn org.mozilla.geckoview.**
+-dontwarn org.yaml.snakeyaml.**

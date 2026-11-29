@@ -4,7 +4,11 @@ plugins {
 
 android {
     namespace = "dev.jellyholo.browser"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "dev.jellyholo.browser"
@@ -44,6 +48,8 @@ android {
 }
 
 dependencies {
+    // Mozilla GeckoView (Firefox Gecko engine, arm64-v8a only)
+    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:161.0.20261118180411")
     // Certificate verifier JNI companion required by libjellytorrent.so (rustls-platform-verifier-android 0.2.0)
     implementation("org.rustls:rustls-platform-verifier:0.2.0")
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.1.10")

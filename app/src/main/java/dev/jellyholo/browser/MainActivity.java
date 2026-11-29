@@ -11,6 +11,7 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -18,7 +19,6 @@ import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
-import android.net.http.SslCertificate;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -27,7 +27,6 @@ import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
-import android.util.Base64;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -40,59 +39,93 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
-import android.webkit.CookieManager;
-import android.webkit.JavascriptInterface;
-import android.webkit.URLUtil;
-import android.webkit.ValueCallback;
-import android.webkit.WebChromeClient;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import org.json.JSONObject;
+import org.mozilla.geckoview.AllowOrDeny;
+import org.mozilla.geckoview.ContentBlocking;
+import org.mozilla.geckoview.GeckoResult;
+import org.mozilla.geckoview.GeckoRuntime;
+import org.mozilla.geckoview.GeckoRuntimeSettings;
+import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.GeckoSessionSettings;
+import org.mozilla.geckoview.GeckoView;
+import org.mozilla.geckoview.MediaSession;
+import org.mozilla.geckoview.SessionFinder;
+import org.mozilla.geckoview.StorageController;
+import org.mozilla.geckoview.WebExtension;
+import org.mozilla.geckoview.WebResponse;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.cert.X509Certificate;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Thin zero-dependency Android host for Holo Browser v2.0:
- * - Full-screen Rust OpenGL ES 3.0 SurfaceView (Dark Holo chrome, tabs, bookmarks, history, downloads, adblock, settings)
- * - System Chromium WebView instances positioned cleanly inside the viewport between top/bottom Holo bars
- * - In-process Rust adblock-rust engine + Element Picker + Downloads + SSL Inspector
+ * Holo Browser (GeckoView-only branch):
+ * - Full-screen transparent Rust OpenGL ES 3.0 TextureView overlay (Dark Holo chrome, tabs, bookmarks,
+ *   history, downloads, torrents, adblock, settings, embedded Holo Video player)
+ * - Mozilla GeckoView (BACKEND_TEXTURE_VIEW) with per-tab GeckoSession instances
+ * - Built-in WebExtension bridging Rust jellyblock adblocker, stream sniffer, element picker & video controls
  */
 public class MainActivity extends Activity {
     static { System.loadLibrary("holobrowser"); }
 
     private static final String TAG = "HoloBrowser";
-    private static final String DESKTOP_UA =
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    private static final String GECKO_EXT_ID = "holobrowser@jellyholo.dev";
+    private static final String GECKO_EXT_URI = "resource://android/assets/gecko_ext/";
+    private static final String GECKO_NATIVE_APP = "holobrowser";
     private static final int REQ_FILE_CHOOSER = 201;
+
+    private static GeckoRuntime geckoRuntime;
+    private static WebExtension geckoExtension;
+
+    private static final class TabSession {
+        final long tabId;
+        final GeckoSession session;
+        final boolean incognito;
+        boolean canBack = false;
+        boolean canForward = false;
+        boolean fullscreen = false;
+        String url = "";
+        String title = "";
+        String lastFindQuery = "";
+        GeckoSession.ProgressDelegate.SecurityInformation security = null;
+        WebExtension.Port contentPort = null;
+        MediaSession mediaSession = null;
+
+        TabSession(long tabId, GeckoSession session, boolean incognito) {
+            this.tabId = tabId;
+            this.session = session;
+            this.incognito = incognito;
+        }
+    }
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService netPool = Executors.newFixedThreadPool(4);
-    private final Map<Long, WebView> webViews = new HashMap<>();
+    private final Map<Long, TabSession> tabSessions = new HashMap<>();
     private final ConcurrentHashMap<Long, String> pageUrls = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, String> sniffedStreams = new ConcurrentHashMap<>();
 
@@ -100,7 +133,7 @@ public class MainActivity extends Activity {
     private TextureView glView;
     private Surface glSurface = null;
     private FrameLayout webContainer;
-    private FrameLayout fullscreenContainer;
+    private GeckoView geckoView;
     private EditText urlInput;
     private EditText findInput;
     private boolean wvVisible = false;
@@ -108,6 +141,7 @@ public class MainActivity extends Activity {
     private int wvTopPx = 0;
     private int wvBottomPx = 0;
     private boolean passTouchToWebView = false;
+    private boolean geckoFullscreen = false;
 
     private long activeTabId = -1;
     private boolean suppressUrlWatch = false;
@@ -117,14 +151,10 @@ public class MainActivity extends Activity {
     private boolean settingForceDark = false;
     private boolean settingDnt = true;
 
-    private String cachedPickerJs = null;
-    private String cachedVideoJs = null;
-    private String cachedMediaSessionJs = null;
-    private ValueCallback<Uri[]> fileUploadCallback = null;
-    private View customFullscreenView = null;
-    private WebChromeClient.CustomViewCallback customFullscreenCallback = null;
+    private GeckoSession.PromptDelegate.FilePrompt pendingFilePrompt = null;
+    private GeckoResult<GeckoSession.PromptDelegate.PromptResponse> pendingFileResult = null;
 
-    // v2.1: Lazy BitTorrent engine, yt-dlp helper, and MediaSession controller
+    // BitTorrent engine, yt-dlp helper, MediaSession controller, and embedded Holo Video player
     private final Object torrentLock = new Object();
     private volatile boolean torrentStarted = false;
     private volatile boolean torrentPolling = false;
@@ -142,10 +172,40 @@ public class MainActivity extends Activity {
         }
     };
 
+    private final WebExtension.MessageDelegate bgExtensionDelegate = new WebExtension.MessageDelegate() {
+        @Override
+        public GeckoResult<Object> onMessage(String nativeApp, Object message, WebExtension.MessageSender sender) {
+            if (!(message instanceof JSONObject)) return null;
+            JSONObject obj = (JSONObject) message;
+            String type = obj.optString("type", "");
+            if ("sniff".equals(type)) {
+                String url = obj.optString("url", "");
+                String page = obj.optString("page", "");
+                long tid = resolveTabIdForPage(page);
+                if (tid >= 0) maybeSniffMediaUrl(tid, url);
+                return GeckoResult.fromValue(Boolean.FALSE);
+            }
+            if ("checkBlock".equals(type)) {
+                String url = obj.optString("url", "");
+                String page = obj.optString("page", "");
+                String accept = obj.optString("accept", "*/*");
+                long tid = resolveTabIdForPage(page);
+                if (page.isEmpty() && tid >= 0) {
+                    page = pageUrls.getOrDefault(tid, "");
+                }
+                boolean block = tid >= 0 && nativeShouldBlock(tid, url, page, accept);
+                return GeckoResult.fromValue(Boolean.valueOf(block));
+            }
+            return GeckoResult.fromValue(Boolean.FALSE);
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         float density = getResources().getDisplayMetrics().density;
+
+        ensureGeckoRuntime();
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#0C0C0C"));
@@ -161,12 +221,20 @@ public class MainActivity extends Activity {
             return v.onApplyWindowInsets(insets);
         });
 
-        // 1. WebView container sits underneath the transparent Rust GL overlay so
-        //    menus, dialogs, and toasts float smoothly over the live webpage!
+        // 1. GeckoView container sits underneath the transparent Rust GL overlay so
+        //    Early-Chrome menus, dialogs, and toasts float smoothly over the live webpage!
         webContainer = new FrameLayout(this);
-        webContainer.setBackgroundColor(Color.parseColor("#000000"));
+        webContainer.setBackgroundColor(Color.parseColor("#0C0C0C"));
         webContainer.setVisibility(View.GONE);
         root.addView(webContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        geckoView = new GeckoView(this);
+        // TextureView backend ensures GeckoView composites cleanly below our transparent Rust GL overlay
+        geckoView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW);
+        geckoView.coverUntilFirstPaint(Color.parseColor("#0C0C0C"));
+        geckoView.setActivityContextDelegate(() -> MainActivity.this);
+        webContainer.addView(geckoView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // 2. Full-screen transparent Rust OpenGL ES 3.0 TextureView overlay
@@ -177,7 +245,7 @@ public class MainActivity extends Activity {
                 if (act == MotionEvent.ACTION_DOWN) {
                     float y = ev.getY();
                     int h = root.getHeight();
-                    if (wvVisible && wvInteractive && y >= wvTopPx && y <= h - wvBottomPx) {
+                    if (geckoFullscreen || (wvVisible && wvInteractive && y >= wvTopPx && y <= h - wvBottomPx)) {
                         passTouchToWebView = true;
                         return false;
                     }
@@ -264,13 +332,6 @@ public class MainActivity extends Activity {
         });
         root.addView(findInput);
 
-        // 5. Fullscreen HTML5 video container
-        fullscreenContainer = new FrameLayout(this);
-        fullscreenContainer.setBackgroundColor(Color.BLACK);
-        fullscreenContainer.setVisibility(View.GONE);
-        root.addView(fullscreenContainer, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
         setContentView(root);
 
         if (Build.VERSION.SDK_INT >= 33) {
@@ -314,6 +375,189 @@ public class MainActivity extends Activity {
         nativeInit(this, getFilesDir().getAbsolutePath(), density, initialUrl);
     }
 
+    private String writeGeckoConfigYaml() {
+        File cfg = new File(getFilesDir(), "geckoview-config.yaml");
+        String yaml = "prefs:\n"
+                // Process & RAM tuning for 4 GB Android devices
+                + "  dom.ipc.processPrelaunch.enabled: false\n"
+                + "  dom.ipc.processCount: 1\n"
+                + "  layers.gpu-process.enabled: false\n"
+                + "  media.utility-process.enabled: false\n"
+                + "  browser.cache.memory.capacity: 32768\n"
+                + "  browser.sessionhistory.max_total_viewers: 1\n"
+                + "  image.mem.surfacecache.max_size_kb: 32768\n"
+                + "  javascript.options.mem.high_water_mark: 64\n"
+                // Snappy Android scroll & fling physics (Gecko expects quoted strings for APZ floats)
+                + "  apz.fling_friction: \"0.0018\"\n"
+                + "  apz.max_velocity_inches_per_ms: \"0.25\"\n"
+                + "  apz.touch_start_tolerance: \"0.02\"\n"
+                + "  apz.touch_move_tolerance: \"0.015\"\n"
+                + "  apz.fling_curve_function_x1: \"0.0\"\n"
+                + "  apz.fling_curve_function_y1: \"0.0\"\n"
+                + "  apz.fling_curve_function_x2: \"1.0\"\n"
+                + "  apz.fling_curve_function_y2: \"1.0\"\n";
+        try (FileOutputStream fos = new FileOutputStream(cfg)) {
+            fos.write(yaml.getBytes(StandardCharsets.UTF_8));
+            return cfg.getAbsolutePath();
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed writing geckoview-config.yaml", t);
+            return null;
+        }
+    }
+
+    private void ensureGeckoRuntime() {
+        if (geckoRuntime == null) {
+            ContentBlocking.Settings cb = new ContentBlocking.Settings.Builder()
+                    .cookieBehavior(settingThirdPartyCookies
+                            ? ContentBlocking.CookieBehavior.ACCEPT_ALL
+                            : ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
+                    .build();
+            GeckoRuntimeSettings.Builder rb = new GeckoRuntimeSettings.Builder()
+                    .javaScriptEnabled(settingJs)
+                    .globalPrivacyControlEnabled(settingDnt)
+                    .preferredColorScheme(settingForceDark
+                            ? GeckoRuntimeSettings.COLOR_SCHEME_DARK
+                            : GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM)
+                    .contentBlocking(cb)
+                    .fissionEnabled(false)
+                    .extensionsProcessEnabled(false)
+                    .lowMemoryDetection(true)
+                    .aboutConfigEnabled(true)
+                    .extensionsWebAPIEnabled(false)
+                    .consoleOutput(false);
+            String cfgPath = writeGeckoConfigYaml();
+            if (cfgPath != null) rb.configFilePath(cfgPath);
+            geckoRuntime = GeckoRuntime.create(getApplicationContext(), rb.build());
+        }
+        installBuiltInExtension();
+    }
+
+    private void installBuiltInExtension() {
+        if (geckoRuntime == null) return;
+        if (geckoExtension != null) {
+            attachExtensionDelegates(geckoExtension);
+            return;
+        }
+        geckoRuntime.getWebExtensionController()
+                .ensureBuiltIn(GECKO_EXT_URI, GECKO_EXT_ID)
+                .accept(ext -> {
+                    if (ext == null) {
+                        Log.w(TAG, "ensureBuiltIn returned null extension");
+                        return;
+                    }
+                    geckoExtension = ext;
+                    if (ext.metaData != null && ext.metaData.allowedInPrivateBrowsing) {
+                        attachExtensionDelegates(ext);
+                    } else {
+                        geckoRuntime.getWebExtensionController()
+                                .setAllowedInPrivateBrowsing(ext, true)
+                                .accept(updated -> {
+                                    WebExtension target = updated != null ? updated : ext;
+                                    geckoExtension = target;
+                                    attachExtensionDelegates(target);
+                                }, err -> {
+                                    Log.w(TAG, "setAllowedInPrivateBrowsing failed", err);
+                                    attachExtensionDelegates(ext);
+                                });
+                    }
+                }, err -> Log.e(TAG, "Failed to install built-in Gecko WebExtension", err));
+    }
+
+    private void attachExtensionDelegates(WebExtension ext) {
+        main.post(() -> {
+            ext.setMessageDelegate(bgExtensionDelegate, GECKO_NATIVE_APP);
+            for (TabSession ts : tabSessions.values()) {
+                attachSessionExtensionDelegate(ts, ext);
+            }
+        });
+    }
+
+    private void attachSessionExtensionDelegate(TabSession ts, WebExtension ext) {
+        if (ext == null || ts == null) return;
+        ts.session.getWebExtensionController().setMessageDelegate(ext, new WebExtension.MessageDelegate() {
+            @Override
+            public void onConnect(WebExtension.Port port) {
+                ts.contentPort = port;
+                port.setDelegate(new WebExtension.PortDelegate() {
+                    @Override
+                    public void onPortMessage(Object message, WebExtension.Port p) {
+                        handleContentPortMessage(ts, p, message);
+                    }
+
+                    @Override
+                    public void onDisconnect(WebExtension.Port p) {
+                        if (ts.contentPort == p) ts.contentPort = null;
+                    }
+                });
+            }
+        }, GECKO_NATIVE_APP);
+    }
+
+    private void handleContentPortMessage(TabSession ts, WebExtension.Port port, Object message) {
+        if (!(message instanceof JSONObject)) return;
+        JSONObject o = (JSONObject) message;
+        String type = o.optString("type", "");
+        switch (type) {
+            case "pageReady": {
+                String page = o.optString("page", ts.url);
+                String hideCss = nativeHideCss(page);
+                if (hideCss != null && !hideCss.isEmpty()) {
+                    postToContent(port, "injectCss", "css", hideCss);
+                }
+                break;
+            }
+            case "videoState": {
+                if (ts.tabId != activeTabId || (embeddedPlayer != null && embeddedPlayer.isActive())) return;
+                boolean playing = o.optBoolean("playing", false);
+                double time = o.optDouble("time", 0.0);
+                double dur = o.optDouble("duration", -1.0);
+                float rate = (float) o.optDouble("rate", 1.0);
+                String title = o.optString("title", ts.title);
+                String page = o.optString("page", ts.url);
+                String src = o.optString("src", "");
+                boolean fs = o.optBoolean("fullscreen", false);
+                activeVideoTabId = ts.tabId;
+                nativeVideoState(ts.tabId, playing, (float) time, (float) dur, rate, title, page, src, fs);
+                if (mediaSession != null) {
+                    String host = extractHost(page);
+                    mediaSession.update(title, host, playing, (long) (time * 1000.0),
+                            dur > 0 ? (long) (dur * 1000.0) : -1L, rate);
+                }
+                break;
+            }
+            case "pickerSelection": {
+                nativePickerSelection(o.optString("label", ""));
+                break;
+            }
+            case "pickerCommit": {
+                nativePickerCommitted(o.optString("selector", ""));
+                break;
+            }
+        }
+    }
+
+    private void postToContent(WebExtension.Port port, String cmd, String key, Object val) {
+        if (port == null) return;
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("cmd", cmd);
+            if (key != null) msg.put(key, val);
+            port.postMessage(msg);
+        } catch (Throwable ignored) {}
+    }
+
+    private long resolveTabIdForPage(String pageUrl) {
+        if (pageUrl != null && !pageUrl.isEmpty()) {
+            for (Map.Entry<Long, String> e : pageUrls.entrySet()) {
+                String u = e.getValue();
+                if (u != null && !u.isEmpty() && (pageUrl.equals(u) || pageUrl.startsWith(u) || u.startsWith(pageUrl))) {
+                    return e.getKey();
+                }
+            }
+        }
+        return activeTabId;
+    }
+
     private EditText createInlineInput(float d, String hint, int imeAction, int inputType) {
         EditText et = new EditText(this);
         et.setSingleLine(true);
@@ -342,8 +586,9 @@ public class MainActivity extends Activity {
     }
 
     private void handleBackPressed() {
-        if (customFullscreenView != null && customFullscreenCallback != null) {
-            customFullscreenCallback.onCustomViewHidden();
+        TabSession active = tabSessions.get(activeTabId);
+        if (active != null && active.fullscreen) {
+            active.session.exitFullScreen();
             return;
         }
         nativeBack();
@@ -356,10 +601,27 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (geckoRuntime != null) {
+            geckoRuntime.configurationChanged(newConfig);
+        }
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         String url = extractIntentUrl(intent);
         if (!url.isEmpty()) nativeNewIntentUrl(url);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        TabSession active = tabSessions.get(activeTabId);
+        if (active != null && (embeddedPlayer == null || !embeddedPlayer.isActive())) {
+            active.session.setActive(true);
+        }
     }
 
     @Override
@@ -382,11 +644,13 @@ public class MainActivity extends Activity {
             try { glSurface.release(); } catch (Throwable ignored) {}
             glSurface = null;
         }
-        for (WebView wv : webViews.values()) {
-            wv.stopLoading();
-            wv.destroy();
+        if (geckoView != null) {
+            try { geckoView.releaseSession(); } catch (Throwable ignored) {}
         }
-        webViews.clear();
+        for (TabSession ts : tabSessions.values()) {
+            try { ts.session.close(); } catch (Throwable ignored) {}
+        }
+        tabSessions.clear();
         netPool.shutdownNow();
         super.onDestroy();
     }
@@ -394,10 +658,32 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_FILE_CHOOSER && fileUploadCallback != null) {
-            Uri[] result = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
-            fileUploadCallback.onReceiveValue(result);
-            fileUploadCallback = null;
+        if (requestCode == REQ_FILE_CHOOSER && pendingFilePrompt != null && pendingFileResult != null) {
+            GeckoSession.PromptDelegate.FilePrompt prompt = pendingFilePrompt;
+            GeckoResult<GeckoSession.PromptDelegate.PromptResponse> res = pendingFileResult;
+            pendingFilePrompt = null;
+            pendingFileResult = null;
+            if (resultCode == RESULT_OK && data != null) {
+                List<Uri> uris = new ArrayList<>();
+                if (data.getClipData() != null) {
+                    ClipData cd = data.getClipData();
+                    for (int i = 0; i < cd.getItemCount(); i++) {
+                        Uri u = cd.getItemAt(i).getUri();
+                        if (u != null) uris.add(u);
+                    }
+                } else if (data.getData() != null) {
+                    uris.add(data.getData());
+                }
+                if (uris.size() == 1) {
+                    res.complete(prompt.confirm(this, uris.get(0)));
+                } else if (uris.size() > 1) {
+                    res.complete(prompt.confirm(this, uris.toArray(new Uri[0])));
+                } else {
+                    res.complete(prompt.dismiss());
+                }
+            } else {
+                res.complete(prompt.dismiss());
+            }
         }
     }
 
@@ -409,32 +695,62 @@ public class MainActivity extends Activity {
             wvInteractive = interactive;
             wvTopPx = Math.max(0, topPx);
             wvBottomPx = Math.max(0, bottomPx);
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            applyWebContainerLayout();
+        });
+    }
+
+    private void applyWebContainerLayout() {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        if (geckoFullscreen) {
+            lp.topMargin = 0;
+            lp.bottomMargin = 0;
+            webContainer.setLayoutParams(lp);
+            webContainer.setVisibility(View.VISIBLE);
+        } else {
             lp.topMargin = wvTopPx;
             lp.bottomMargin = wvBottomPx;
             webContainer.setLayoutParams(lp);
-            webContainer.setVisibility(visible && customFullscreenView == null ? View.VISIBLE : View.GONE);
-        });
+            webContainer.setVisibility(wvVisible ? View.VISIBLE : View.GONE);
+        }
     }
 
     public void onCreateWebView(long tabId, boolean incognito, boolean desktop, String url) {
         main.post(() -> {
-            WebView wv = new WebView(this);
-            wv.setBackgroundColor(Color.parseColor("#0C0C0C"));
-            wv.setLayoutParams(new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            configureWebView(wv, tabId, incognito, desktop);
-            webViews.put(tabId, wv);
-            webContainer.addView(wv);
-            boolean isAct = tabId == activeTabId;
-            wv.setVisibility(isAct ? View.VISIBLE : View.GONE);
-            if (!isAct) {
-                wv.onPause();
+            ensureGeckoRuntime();
+            GeckoSessionSettings settings = new GeckoSessionSettings.Builder()
+                    .usePrivateMode(incognito)
+                    .allowJavascript(settingJs)
+                    .useTrackingProtection(true)
+                    .suspendMediaWhenInactive(true)
+                    .userAgentMode(desktop
+                            ? GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                            : GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+                    .viewportMode(desktop
+                            ? GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                            : GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
+                    .build();
+
+            GeckoSession session = new GeckoSession(settings);
+            TabSession ts = new TabSession(tabId, session, incognito);
+            configureSessionDelegates(ts);
+            session.open(geckoRuntime);
+
+            if (geckoExtension != null) {
+                attachSessionExtensionDelegate(ts, geckoExtension);
             }
+
+            tabSessions.put(tabId, ts);
+            if (tabId == activeTabId) {
+                attachActiveSession(ts);
+            } else {
+                session.setActive(false);
+            }
+
             if (url != null && !url.isEmpty()) {
+                ts.url = url;
                 pageUrls.put(tabId, url);
-                loadUrlWithHeaders(wv, url);
+                loadUrlInSession(session, url);
             }
         });
     }
@@ -442,83 +758,112 @@ public class MainActivity extends Activity {
     public void onSwitchWebView(long tabId) {
         main.post(() -> {
             activeTabId = tabId;
-            for (Map.Entry<Long, WebView> e : webViews.entrySet()) {
-                boolean isAct = e.getKey() == tabId;
-                e.getValue().setVisibility(isAct ? View.VISIBLE : View.GONE);
-                if (isAct) e.getValue().onResume();
-                else e.getValue().onPause();
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null) {
+                attachActiveSession(ts);
             }
         });
     }
 
+    private void attachActiveSession(TabSession ts) {
+        if (geckoView == null || ts == null) return;
+        GeckoSession cur = geckoView.getSession();
+        if (cur != ts.session) {
+            if (cur != null) {
+                cur.setActive(false);
+                if (geckoRuntime != null) {
+                    geckoRuntime.getWebExtensionController().setTabActive(cur, false);
+                }
+                geckoView.releaseSession();
+            }
+            geckoView.setSession(ts.session);
+        }
+        ts.session.setActive(true);
+        if (geckoRuntime != null) {
+            geckoRuntime.getWebExtensionController().setTabActive(ts.session, true);
+        }
+    }
+
     public void onCloseWebView(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.remove(tabId);
+            TabSession ts = tabSessions.remove(tabId);
             pageUrls.remove(tabId);
             sniffedStreams.remove(tabId);
-            if (wv != null) {
-                webContainer.removeView(wv);
-                wv.stopLoading();
-                wv.clearHistory();
-                wv.destroy();
+            if (ts != null) {
+                if (geckoView != null && geckoView.getSession() == ts.session) {
+                    geckoView.releaseSession();
+                }
+                if (ts.fullscreen) {
+                    geckoFullscreen = false;
+                    applyWebContainerLayout();
+                    endPlayerSessionOrientation();
+                }
+                try { ts.session.close(); } catch (Throwable ignored) {}
             }
         });
     }
 
     public void onLoadUrl(long tabId, String url) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null) {
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null && url != null) {
+                ts.url = url;
                 pageUrls.put(tabId, url);
-                loadUrlWithHeaders(wv, url);
+                loadUrlInSession(ts.session, url);
             }
         });
     }
 
-    private void loadUrlWithHeaders(WebView wv, String url) {
+    private void loadUrlInSession(GeckoSession session, String url) {
         if (settingDnt) {
             Map<String, String> headers = new HashMap<>();
             headers.put("DNT", "1");
-            wv.loadUrl(url, headers);
+            session.load(new GeckoSession.Loader().uri(url).additionalHeaders(headers));
         } else {
-            wv.loadUrl(url);
+            session.loadUri(url);
         }
     }
 
     public void onGoBack(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null && wv.canGoBack()) wv.goBack();
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null && ts.canBack) ts.session.goBack();
         });
     }
 
     public void onGoForward(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null && wv.canGoForward()) wv.goForward();
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null && ts.canForward) ts.session.goForward();
         });
     }
 
     public void onReload(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null) wv.reload();
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null) ts.session.reload();
         });
     }
 
     public void onStopLoading(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null) wv.stopLoading();
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null) ts.session.stop();
         });
     }
 
     public void onSetDesktopMode(long tabId, boolean enabled) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null) {
-                applyDesktopSetting(wv.getSettings(), enabled);
-                wv.reload();
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null) {
+                GeckoSessionSettings s = ts.session.getSettings();
+                s.setUserAgentMode(enabled
+                        ? GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                        : GeckoSessionSettings.USER_AGENT_MODE_MOBILE);
+                s.setViewportMode(enabled
+                        ? GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                        : GeckoSessionSettings.VIEWPORT_MODE_MOBILE);
+                ts.session.reload();
             }
         });
     }
@@ -529,36 +874,49 @@ public class MainActivity extends Activity {
             settingThirdPartyCookies = thirdPartyCookies;
             settingForceDark = forceDark;
             settingDnt = dnt;
-            CookieManager cm = CookieManager.getInstance();
-            for (WebView wv : webViews.values()) {
-                WebSettings ws = wv.getSettings();
-                ws.setJavaScriptEnabled(js);
-                cm.setAcceptThirdPartyCookies(wv, thirdPartyCookies);
-                if (Build.VERSION.SDK_INT >= 33) {
-                    ws.setAlgorithmicDarkeningAllowed(forceDark);
-                }
+            if (geckoRuntime != null) {
+                GeckoRuntimeSettings rs = geckoRuntime.getSettings();
+                rs.setJavaScriptEnabled(js);
+                rs.setGlobalPrivacyControl(dnt);
+                rs.setPreferredColorScheme(forceDark
+                        ? GeckoRuntimeSettings.COLOR_SCHEME_DARK
+                        : GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM);
+                rs.getContentBlocking().setCookieBehavior(thirdPartyCookies
+                        ? ContentBlocking.CookieBehavior.ACCEPT_ALL
+                        : ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS);
+            }
+            for (TabSession ts : tabSessions.values()) {
+                ts.session.getSettings().setAllowJavascript(js);
             }
         });
     }
 
     public void onCaptureTabThumb(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv == null || wv.getWidth() <= 0 || wv.getHeight() <= 0) return;
+            if (tabId != activeTabId || geckoView == null
+                    || geckoView.getWidth() <= 0 || geckoView.getHeight() <= 0) {
+                return;
+            }
             try {
-                int vw = wv.getWidth();
-                int vh = Math.min(wv.getHeight(), vw);
-                float scale = 256f / Math.max(1, vw);
-                Bitmap bmp = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888);
-                Canvas c = new Canvas(bmp);
-                c.drawColor(Color.parseColor("#141414"));
-                c.scale(scale, scale);
-                c.translate(-wv.getScrollX(), -wv.getScrollY());
-                wv.draw(c);
-                ByteBuffer buf = ByteBuffer.allocate(256 * 256 * 4);
-                bmp.copyPixelsToBuffer(buf);
-                bmp.recycle();
-                nativeTabThumb(tabId, buf.array());
+                geckoView.capturePixels().accept(src -> {
+                    if (src == null) return;
+                    try {
+                        Bitmap out = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888);
+                        Canvas c = new Canvas(out);
+                        c.drawColor(Color.parseColor("#141414"));
+                        int cropH = Math.min(src.getHeight(), src.getWidth());
+                        Rect srcRect = new Rect(0, 0, src.getWidth(), Math.max(1, cropH));
+                        Rect dstRect = new Rect(0, 0, 256, 256);
+                        c.drawBitmap(src, srcRect, dstRect, null);
+                        ByteBuffer buf = ByteBuffer.allocate(256 * 256 * 4);
+                        out.copyPixelsToBuffer(buf);
+                        out.recycle();
+                        src.recycle();
+                        nativeTabThumb(tabId, buf.array());
+                    } catch (Throwable t) {
+                        Log.w(TAG, "thumb scale failed", t);
+                    }
+                }, err -> Log.w(TAG, "capturePixels failed", err));
             } catch (Throwable t) {
                 Log.w(TAG, "thumb capture failed", t);
             }
@@ -621,91 +979,96 @@ public class MainActivity extends Activity {
 
     public void onFindInPage(long tabId, String query) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv == null) return;
+            TabSession ts = tabSessions.get(tabId);
+            if (ts == null) return;
+            SessionFinder finder = ts.session.getFinder();
             if (query == null || query.isEmpty()) {
-                wv.clearMatches();
+                ts.lastFindQuery = "";
+                finder.clear();
                 nativeFindResults(0, 0);
             } else {
-                wv.findAllAsync(query);
+                ts.lastFindQuery = query;
+                finder.setDisplayFlags(GeckoSession.FINDER_DISPLAY_HIGHLIGHT_ALL);
+                finder.find(query, GeckoSession.FINDER_FIND_FORWARD).accept(r -> {
+                    if (r != null) {
+                        int cur = r.current > 0 ? r.current - 1 : 0;
+                        nativeFindResults(cur, r.total);
+                    }
+                });
             }
         });
     }
 
     public void onFindNext(long tabId, boolean forward) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null) wv.findNext(forward);
+            TabSession ts = tabSessions.get(tabId);
+            if (ts == null || ts.lastFindQuery.isEmpty()) return;
+            int flags = forward ? GeckoSession.FINDER_FIND_FORWARD : GeckoSession.FINDER_FIND_BACKWARDS;
+            ts.session.getFinder().find(null, flags).accept(r -> {
+                if (r != null) {
+                    int cur = r.current > 0 ? r.current - 1 : 0;
+                    nativeFindResults(cur, r.total);
+                }
+            });
         });
     }
 
     public void onClearFind(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null) wv.clearMatches();
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null) {
+                ts.lastFindQuery = "";
+                ts.session.getFinder().clear();
+            }
         });
     }
 
     public void onStartElementPicker(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv == null) return;
-            String js = loadPickerJs();
-            if (!js.isEmpty()) {
-                wv.evaluateJavascript(js + "\nwindow.__jhPicker && window.__jhPicker.start();", null);
-            }
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null) postToContent(ts.contentPort, "startPicker", null, null);
         });
     }
 
     public void onPickerBigger(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null) wv.evaluateJavascript("window.__jhPicker && window.__jhPicker.bigger();", null);
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null) postToContent(ts.contentPort, "pickerBigger", null, null);
         });
     }
 
     public void onPickerSmaller(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null) wv.evaluateJavascript("window.__jhPicker && window.__jhPicker.smaller();", null);
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null) postToContent(ts.contentPort, "pickerSmaller", null, null);
         });
     }
 
     public void onPickerCommit(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv == null) return;
-            wv.evaluateJavascript("window.__jhPicker ? window.__jhPicker.selector() : ''", val -> {
-                String sel = unquoteJsString(val);
-                wv.evaluateJavascript("window.__jhPicker && window.__jhPicker.stop();", null);
-                nativePickerCommitted(sel);
-            });
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null && ts.contentPort != null) {
+                postToContent(ts.contentPort, "pickerCommit", null, null);
+            } else {
+                nativePickerCommitted("");
+            }
         });
     }
 
     public void onStopElementPicker(long tabId) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null) wv.evaluateJavascript("window.__jhPicker && window.__jhPicker.stop();", null);
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null) postToContent(ts.contentPort, "stopPicker", null, null);
         });
     }
 
     public void onInjectHideCss(long tabId, String css) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null && css != null && !css.isEmpty()) {
-                injectCss(wv, css);
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null && css != null && !css.isEmpty()) {
+                postToContent(ts.contentPort, "injectCss", "css", css);
             }
         });
-    }
-
-    private void injectCss(WebView wv, String css) {
-        String b64 = Base64.encodeToString(css.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-        String js = "(()=>{var s=document.getElementById('__hb_hide');"
-                + "if(!s){s=document.createElement('style');s.id='__hb_hide';"
-                + "(document.head||document.documentElement).appendChild(s);}"
-                + "s.textContent=atob('" + b64 + "');})();";
-        wv.evaluateJavascript(js, null);
     }
 
     public void onFetchSuggestions(String query, String engineUrl) {
@@ -752,8 +1115,7 @@ public class MainActivity extends Activity {
                 conn.setConnectTimeout(15000);
                 conn.setReadTimeout(30000);
                 conn.setInstanceFollowRedirects(true);
-                String cookies = CookieManager.getInstance().getCookie(urlStr);
-                if (cookies != null) conn.setRequestProperty("Cookie", cookies);
+                conn.setRequestProperty("User-Agent", GeckoSession.getDefaultUserAgent());
                 conn.connect();
                 int code = conn.getResponseCode();
                 if (code >= 400) {
@@ -762,8 +1124,7 @@ public class MainActivity extends Activity {
                 }
                 long total = conn.getContentLengthLong();
                 if (total < 0) total = 0;
-                File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                if (!dlDir.exists()) dlDir.mkdirs();
+                File dlDir = resolveTorrentDownloadDir();
                 File dst = uniqueFile(dlDir, filename);
 
                 long done = 0;
@@ -857,13 +1218,12 @@ public class MainActivity extends Activity {
 
     public void onClearBrowserData(boolean cache, boolean cookies) {
         main.post(() -> {
-            if (cache) {
-                for (WebView wv : webViews.values()) wv.clearCache(true);
-            }
-            if (cookies) {
-                CookieManager cm = CookieManager.getInstance();
-                cm.removeAllCookies(null);
-                cm.flush();
+            if (geckoRuntime == null) return;
+            long flags = 0L;
+            if (cache) flags |= StorageController.ClearFlags.ALL_CACHES;
+            if (cookies) flags |= StorageController.ClearFlags.COOKIES | StorageController.ClearFlags.SITE_DATA;
+            if (flags != 0L) {
+                geckoRuntime.getStorageController().clearData(flags);
             }
         });
     }
@@ -977,7 +1337,7 @@ public class MainActivity extends Activity {
         main.post(this::finish);
     }
 
-    // --- v2.1: BitTorrent, yt-dlp, and Web Video Controls ---
+    // --- BitTorrent, yt-dlp, and Embedded Video Player ---
 
     private boolean startTorrentEngineBlocking() {
         synchronized (torrentLock) {
@@ -1145,8 +1505,8 @@ public class MainActivity extends Activity {
         main.post(() -> {
             beginPlayerSessionOrientation();
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            WebView activeWv = webViews.get(activeTabId);
-            if (activeWv != null) activeWv.onPause();
+            TabSession active = tabSessions.get(activeTabId);
+            if (active != null) active.session.setActive(false);
             String resolved = sourceUrl;
             if (resolved != null && resolved.startsWith("dl://")) {
                 File f = resolveLocalFile(resolved);
@@ -1161,8 +1521,8 @@ public class MainActivity extends Activity {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (embeddedPlayer != null) embeddedPlayer.close();
             if (mediaSession != null) mediaSession.clear();
-            WebView activeWv = webViews.get(activeTabId);
-            if (activeWv != null) activeWv.onResume();
+            TabSession active = tabSessions.get(activeTabId);
+            if (active != null) active.session.setActive(true);
             endPlayerSessionOrientation();
         });
     }
@@ -1220,9 +1580,12 @@ public class MainActivity extends Activity {
 
     public void onVideoCmd(long tabId, String cmdJson) {
         main.post(() -> {
-            WebView wv = webViews.get(tabId);
-            if (wv != null && cmdJson != null) {
-                wv.evaluateJavascript("window.__jhVideo && window.__jhVideo.handle(" + cmdJson + ");", null);
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null && cmdJson != null) {
+                try {
+                    JSONObject payload = new JSONObject(cmdJson);
+                    postToContent(ts.contentPort, "videoCmd", "payload", payload);
+                } catch (Throwable ignored) {}
             }
         });
     }
@@ -1232,142 +1595,117 @@ public class MainActivity extends Activity {
         if (tid >= 0) onVideoCmd(tid, cmdJson);
     }
 
-    // --- WebView Setup ---
+    // --- GeckoSession Delegates ---
 
-    private void configureWebView(WebView wv, long tabId, boolean incognito, boolean desktop) {
-        WebSettings ws = wv.getSettings();
-        ws.setJavaScriptEnabled(settingJs);
-        ws.setDomStorageEnabled(!incognito);
-        ws.setDatabaseEnabled(!incognito);
-        ws.setBuiltInZoomControls(true);
-        ws.setDisplayZoomControls(false);
-        ws.setSupportZoom(true);
-        ws.setLoadWithOverviewMode(true);
-        ws.setUseWideViewPort(true);
-        ws.setMediaPlaybackRequiresUserGesture(false);
-        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-        ws.setSupportMultipleWindows(true);
-        if (incognito) {
-            ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
-        }
-        if (Build.VERSION.SDK_INT >= 33) {
-            ws.setAlgorithmicDarkeningAllowed(settingForceDark);
-        }
-        applyDesktopSetting(ws, desktop);
+    private void configureSessionDelegates(TabSession ts) {
+        long tabId = ts.tabId;
+        GeckoSession session = ts.session;
 
-        CookieManager cm = CookieManager.getInstance();
-        cm.setAcceptCookie(!incognito);
-        cm.setAcceptThirdPartyCookies(wv, !incognito && settingThirdPartyCookies);
-
-        wv.addJavascriptInterface(new Object() {
-            @JavascriptInterface
-            public void onPick(String label) {
-                nativePickerSelection(label != null ? label : "");
-            }
-        }, "JellyHolo");
-
-        wv.addJavascriptInterface(new Object() {
-            @JavascriptInterface
-            public void postMessage(String json) {
-                if (json == null || json.isEmpty()) return;
-                if (tabId != activeTabId || (embeddedPlayer != null && embeddedPlayer.isActive())) return;
-                try {
-                    JSONObject o = new JSONObject(json);
-                    if (!"state".equals(o.optString("type"))) return;
-                    boolean playing = o.optBoolean("playing", false);
-                    double time = o.optDouble("time", 0.0);
-                    double dur = o.optDouble("duration", -1.0);
-                    float rate = (float) o.optDouble("rate", 1.0);
-                    String title = o.optString("title", "");
-                    String page = o.optString("page", "");
-                    String src = o.optString("src", "");
-                    boolean fs = o.optBoolean("fullscreen", false);
-                    activeVideoTabId = tabId;
-                    nativeVideoState(tabId, playing, (float) time, (float) dur, rate, title, page, src, fs);
-                    if (mediaSession != null) {
-                        String host = "";
-                        try {
-                            Uri u = Uri.parse(page);
-                            if (u.getHost() != null) host = u.getHost();
-                        } catch (Throwable ignored) {}
-                        mediaSession.update(title, host, playing, (long) (time * 1000.0),
-                                dur > 0 ? (long) (dur * 1000.0) : -1L, rate);
-                    }
-                } catch (Throwable ignored) {}
-            }
-        }, "jhVideo");
-
-        wv.setFindListener((active, count, done) -> nativeFindResults(active, count));
-
-        wv.setDownloadListener((url, ua, contentDisposition, mimetype, contentLength) -> {
-            String name = URLUtil.guessFileName(url, contentDisposition, mimetype);
-            nativeDownloadRequested(url, name != null ? name : "", mimetype != null ? mimetype : "");
-        });
-
-        wv.setOnLongClickListener(v -> {
-            WebView.HitTestResult res = wv.getHitTestResult();
-            if (res == null || res.getExtra() == null) return false;
-            int t = res.getType();
-            if (t == WebView.HitTestResult.SRC_ANCHOR_TYPE
-                    || t == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
-                    || t == WebView.HitTestResult.IMAGE_TYPE) {
-                boolean isImg = (t == WebView.HitTestResult.IMAGE_TYPE);
-                nativeLongPressLink(res.getExtra(), isImg);
-                return true;
-            }
-            return false;
-        });
-
-        wv.setWebViewClient(new WebViewClient() {
+        session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
             @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
-                if (req == null || req.getUrl() == null || req.isForMainFrame()) return null;
-                String reqUrl = req.getUrl().toString();
-                String pgUrl = pageUrls.getOrDefault(tabId, "");
-                Map<String, String> hdrs = req.getRequestHeaders();
-                String accept = hdrs != null ? hdrs.getOrDefault("Accept", "") : "";
-                if (nativeShouldBlock(tabId, reqUrl, pgUrl, accept)) {
-                    return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", null,
-                            new ByteArrayInputStream(new byte[0]));
-                }
-                maybeSniffMediaUrl(tabId, reqUrl);
-                return null;
+            public void onLocationChange(GeckoSession s, String url,
+                                         List<GeckoSession.PermissionDelegate.ContentPermission> perms,
+                                         Boolean hasUserGesture) {
+                String u = nonNull(url);
+                ts.url = u;
+                pageUrls.put(tabId, u);
             }
 
             @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
-                if (req == null || req.getUrl() == null) return false;
-                Uri u = req.getUrl();
-                String s = u.toString();
+            public void onCanGoBack(GeckoSession s, boolean canGoBack) {
+                ts.canBack = canGoBack;
+            }
+
+            @Override
+            public void onCanGoForward(GeckoSession s, boolean canGoForward) {
+                ts.canForward = canGoForward;
+            }
+
+            @Override
+            public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession s, LoadRequest req) {
+                if (req == null || req.uri == null) return GeckoResult.allow();
+                String uriStr = req.uri;
+                Uri u = Uri.parse(uriStr);
                 String scheme = u.getScheme() != null ? u.getScheme().toLowerCase(Locale.ROOT) : "";
                 if (scheme.equals("magnet")) {
-                    nativeNewIntentUrl(s);
-                    return true;
+                    nativeNewIntentUrl(uriStr);
+                    return GeckoResult.deny();
                 }
                 if (scheme.equals("http") || scheme.equals("https")) {
                     String from = pageUrls.getOrDefault(tabId, "");
-                    if (nativeShouldBlockPage(tabId, s, from)) {
+                    if (nativeShouldBlockPage(tabId, uriStr, from)) {
                         nativeToast("Blocked ad redirect");
-                        return true;
+                        return GeckoResult.deny();
                     }
-                    return false;
+                    return GeckoResult.allow();
+                }
+                if (scheme.equals("about") || scheme.equals("data") || scheme.equals("blob")
+                        || scheme.equals("javascript") || scheme.equals("file")
+                        || scheme.equals("resource") || scheme.equals("moz-extension")) {
+                    return GeckoResult.allow();
                 }
                 // External schemes (mailto:, tel:, intent://, etc.)
                 try {
                     Intent ext = scheme.equals("intent")
-                            ? Intent.parseUri(s, Intent.URI_INTENT_SCHEME)
+                            ? Intent.parseUri(uriStr, Intent.URI_INTENT_SCHEME)
                             : new Intent(Intent.ACTION_VIEW, u);
                     ext.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(ext);
-                    return true;
-                } catch (Throwable ignored) {
-                    return true;
-                }
+                } catch (Throwable ignored) {}
+                return GeckoResult.deny();
             }
 
             @Override
-            public void onPageStarted(WebView view, String url, Bitmap favicon) {
-                String u = url != null ? url : "";
+            public GeckoResult<GeckoSession> onNewSession(GeckoSession s, String uri) {
+                String from = pageUrls.getOrDefault(tabId, "");
+                if (uri != null && (uri.startsWith("http://") || uri.startsWith("https://"))) {
+                    if (!nativeShouldBlockPage(tabId, uri, from)) {
+                        nativeNewIntentUrl(uri);
+                    }
+                    return GeckoResult.fromValue(null);
+                }
+                // Handle JS `const w = window.open(""); w.location = url;` popups (e.g. Google account switcher)
+                if (uri == null || uri.isEmpty() || uri.equals("about:blank")) {
+                    GeckoSessionSettings tempSettings = new GeckoSessionSettings.Builder()
+                            .usePrivateMode(ts.incognito)
+                            .allowJavascript(settingJs)
+                            .build();
+                    GeckoSession temp = new GeckoSession(tempSettings);
+                    final boolean[] handled = { false };
+                    temp.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
+                        @Override
+                        public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession ts2, LoadRequest r) {
+                            if (r != null && r.uri != null
+                                    && (r.uri.startsWith("http://") || r.uri.startsWith("https://"))) {
+                                if (!handled[0]) {
+                                    handled[0] = true;
+                                    if (!nativeShouldBlockPage(tabId, r.uri, from)) {
+                                        nativeNewIntentUrl(r.uri);
+                                    }
+                                    main.post(() -> { try { temp.close(); } catch (Throwable ignored) {} });
+                                }
+                                return GeckoResult.deny();
+                            }
+                            return GeckoResult.allow();
+                        }
+                    });
+                    main.postDelayed(() -> {
+                        if (!handled[0]) {
+                            handled[0] = true;
+                            try { temp.close(); } catch (Throwable ignored) {}
+                        }
+                    }, 8000);
+                    return GeckoResult.fromValue(temp);
+                }
+                return GeckoResult.fromValue(null);
+            }
+        });
+
+        session.setProgressDelegate(new GeckoSession.ProgressDelegate() {
+            @Override
+            public void onPageStart(GeckoSession s, String url) {
+                String u = nonNull(url);
+                ts.url = u;
                 pageUrls.put(tabId, u);
                 sniffedStreams.remove(tabId);
                 nativePageStarted(tabId, u);
@@ -1375,121 +1713,150 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onPageFinished(WebView view, String url) {
-                String u = url != null ? url : "";
-                pageUrls.put(tabId, u);
-                String title = view.getTitle() != null ? view.getTitle() : "";
-                String host = "";
-                try {
-                    Uri parsed = Uri.parse(u);
-                    if (parsed.getHost() != null) host = parsed.getHost();
-                } catch (Throwable ignored) {}
-                boolean isHttps = u.startsWith("https://");
-                String toCn = "", toO = "", byCn = "", byO = "", fromD = "", untilD = "";
-                SslCertificate cert = view.getCertificate();
-                if (cert != null) {
-                    SslCertificate.DName to = cert.getIssuedTo();
-                    SslCertificate.DName by = cert.getIssuedBy();
-                    if (to != null) {
-                        toCn = nonNull(to.getCName());
-                        toO = nonNull(to.getOName());
-                    }
-                    if (by != null) {
-                        byCn = nonNull(by.getCName());
-                        byO = nonNull(by.getOName());
-                    }
-                    SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
-                    Date d1 = cert.getValidNotBeforeDate();
-                    Date d2 = cert.getValidNotAfterDate();
-                    if (d1 != null) fromD = fmt.format(d1);
-                    if (d2 != null) untilD = fmt.format(d2);
+            public void onProgressChange(GeckoSession s, int progress) {
+                nativePageProgress(tabId, progress);
+            }
+
+            @Override
+            public void onSecurityChange(GeckoSession s, SecurityInformation sec) {
+                ts.security = sec;
+                if (sec != null && sec.certificate != null && ts.url != null && !ts.url.isEmpty()) {
+                    pushPageFinished(ts);
                 }
-                nativePageFinished(tabId, u, title, view.canGoBack(), view.canGoForward(),
-                        host, isHttps, toCn, toO, byCn, byO, fromD, untilD);
-                String hideCss = nativeHideCss(u);
-                if (hideCss != null && !hideCss.isEmpty()) {
-                    injectCss(view, hideCss);
+            }
+
+            @Override
+            public void onPageStop(GeckoSession s, boolean success) {
+                pushPageFinished(ts);
+                String hideCss = nativeHideCss(ts.url);
+                if (hideCss != null && !hideCss.isEmpty() && ts.contentPort != null) {
+                    postToContent(ts.contentPort, "injectCss", "css", hideCss);
                 }
-                String msJs = loadAssetJs("MediaSessionAPI.js");
-                if (!msJs.isEmpty()) view.evaluateJavascript(msJs, null);
-                String vJs = loadAssetJs("video.js");
-                if (!vJs.isEmpty()) view.evaluateJavascript(vJs, null);
             }
         });
 
-        wv.setWebChromeClient(new WebChromeClient() {
+        session.setContentDelegate(new GeckoSession.ContentDelegate() {
             @Override
-            public void onProgressChanged(WebView view, int newProgress) {
-                nativePageProgress(tabId, newProgress);
+            public void onTitleChange(GeckoSession s, String title) {
+                ts.title = nonNull(title);
+                nativePageTitle(tabId, ts.title);
             }
 
             @Override
-            public void onReceivedTitle(WebView view, String title) {
-                if (title != null) nativePageTitle(tabId, title);
-            }
-
-            @Override
-            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
-                WebView.HitTestResult res = view.getHitTestResult();
-                String extra = res != null ? res.getExtra() : null;
-                if (extra != null && (extra.startsWith("http://") || extra.startsWith("https://"))) {
-                    String from = pageUrls.getOrDefault(tabId, "");
-                    if (!nativeShouldBlockPage(tabId, extra, from)) {
-                        nativeNewIntentUrl(extra);
-                    }
-                }
-                return false;
-            }
-
-            @Override
-            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams params) {
-                if (fileUploadCallback != null) fileUploadCallback.onReceiveValue(null);
-                fileUploadCallback = filePathCallback;
-                try {
-                    startActivityForResult(params.createIntent(), REQ_FILE_CHOOSER);
-                    return true;
-                } catch (Throwable t) {
-                    fileUploadCallback = null;
-                    return false;
+            public void onContextMenu(GeckoSession s, int screenX, int screenY, ContextElement element) {
+                if (element == null) return;
+                if (element.linkUri != null && !element.linkUri.isEmpty()) {
+                    nativeLongPressLink(element.linkUri, false);
+                } else if (element.type == ContextElement.TYPE_IMAGE
+                        && element.srcUri != null && !element.srcUri.isEmpty()) {
+                    nativeLongPressLink(element.srcUri, true);
                 }
             }
 
             @Override
-            public void onShowCustomView(View view, CustomViewCallback callback) {
-                // If we sniffed a live .m3u8/.mp4 stream for this tab, hand off to embedded Holo Video player!
-                if (sniffedStreams.containsKey(tabId)) {
-                    try { callback.onCustomViewHidden(); } catch (Throwable ignored) {}
+            public void onExternalResponse(GeckoSession s, WebResponse response) {
+                if (response == null || response.uri == null) return;
+                String mime = headerIgnoreCase(response.headers, "content-type");
+                if (mime.contains(";")) mime = mime.substring(0, mime.indexOf(';')).trim();
+                String disp = headerIgnoreCase(response.headers, "content-disposition");
+                String name = guessFileName(response.uri, disp, mime);
+                if (response.body != null) {
+                    try { response.body.close(); } catch (Throwable ignored) {}
+                }
+                nativeDownloadRequested(response.uri, name, mime);
+            }
+
+            @Override
+            public void onFullScreen(GeckoSession s, boolean fullScreen) {
+                if (fullScreen && sniffedStreams.containsKey(tabId)) {
+                    s.exitFullScreen();
                     nativeTryTakeoverFullscreen(tabId);
                     return;
                 }
-                if (customFullscreenView != null) {
-                    callback.onCustomViewHidden();
-                    return;
+                ts.fullscreen = fullScreen;
+                geckoFullscreen = fullScreen;
+                if (fullScreen) {
+                    beginPlayerSessionOrientation();
+                } else {
+                    endPlayerSessionOrientation();
                 }
-                customFullscreenView = view;
-                customFullscreenCallback = callback;
-                beginPlayerSessionOrientation();
-                fullscreenContainer.removeAllViews();
-                fullscreenContainer.addView(view, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                fullscreenContainer.setVisibility(View.VISIBLE);
-                webContainer.setVisibility(View.GONE);
+                applyWebContainerLayout();
             }
 
             @Override
-            public void onHideCustomView() {
-                if (customFullscreenView == null) return;
-                fullscreenContainer.removeAllViews();
-                fullscreenContainer.setVisibility(View.GONE);
-                customFullscreenView = null;
-                if (customFullscreenCallback != null) {
-                    customFullscreenCallback.onCustomViewHidden();
-                    customFullscreenCallback = null;
-                }
-                webContainer.setVisibility(View.VISIBLE);
-                endPlayerSessionOrientation();
+            public void onCrash(GeckoSession s) {
+                Log.e(TAG, "GeckoSession content process crashed for tab " + tabId);
+                nativeToast("Page crashed — reloading");
+                s.reload();
             }
         });
+
+        session.setPromptDelegate(new GeckoSession.PromptDelegate() {
+            @Override
+            public GeckoResult<PromptResponse> onFilePrompt(GeckoSession s, FilePrompt prompt) {
+                if (pendingFileResult != null && pendingFilePrompt != null) {
+                    pendingFileResult.complete(pendingFilePrompt.dismiss());
+                }
+                GeckoResult<PromptResponse> res = new GeckoResult<>();
+                pendingFilePrompt = prompt;
+                pendingFileResult = res;
+                try {
+                    Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("*/*");
+                    if (prompt.mimeTypes != null && prompt.mimeTypes.length > 0) {
+                        i.putExtra(Intent.EXTRA_MIME_TYPES, prompt.mimeTypes);
+                    }
+                    if (prompt.type == FilePrompt.Type.MULTIPLE) {
+                        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
+                    startActivityForResult(Intent.createChooser(i, "Select file"), REQ_FILE_CHOOSER);
+                } catch (Throwable t) {
+                    pendingFilePrompt = null;
+                    pendingFileResult = null;
+                    res.complete(prompt.dismiss());
+                }
+                return res;
+            }
+        });
+
+        session.setMediaSessionDelegate(new MediaSession.Delegate() {
+            @Override
+            public void onActivated(GeckoSession s, MediaSession ms) {
+                ts.mediaSession = ms;
+            }
+
+            @Override
+            public void onDeactivated(GeckoSession s, MediaSession ms) {
+                if (ts.mediaSession == ms) ts.mediaSession = null;
+            }
+        });
+    }
+
+    private void pushPageFinished(TabSession ts) {
+        String u = ts.url != null ? ts.url : "";
+        String host = extractHost(u);
+        boolean isHttps = u.startsWith("https://")
+                || (ts.security != null && ts.security.isSecure);
+        String toCn = "", toO = "", byCn = "", byO = "", fromD = "", untilD = "";
+        if (ts.security != null && ts.security.certificate != null) {
+            X509Certificate cert = ts.security.certificate;
+            try {
+                String subj = cert.getSubjectX500Principal().getName();
+                String iss = cert.getIssuerX500Principal().getName();
+                toCn = parseDnField(subj, "CN");
+                toO = parseDnField(subj, "O");
+                byCn = parseDnField(iss, "CN");
+                byO = parseDnField(iss, "O");
+                SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                Date d1 = cert.getNotBefore();
+                Date d2 = cert.getNotAfter();
+                if (d1 != null) fromD = fmt.format(d1);
+                if (d2 != null) untilD = fmt.format(d2);
+            } catch (Throwable ignored) {}
+        }
+        nativePageFinished(ts.tabId, u, ts.title, ts.canBack, ts.canForward,
+                host, isHttps, toCn, toO, byCn, byO, fromD, untilD);
     }
 
     private void maybeSniffMediaUrl(long tabId, String reqUrl) {
@@ -1503,10 +1870,8 @@ public class MainActivity extends Activity {
         boolean isHls = low.endsWith(".m3u8");
         boolean isDirect = low.endsWith(".mp4") || low.endsWith(".webm");
         if (!isHls && !isDirect) return;
-        // Skip tiny preview/thumbnail/sprite clips
         if (low.contains("preview") || low.contains("thumb") || low.contains("sprite") || low.contains("teaser")) return;
         String existing = sniffedStreams.get(tabId);
-        // Keep the first master .m3u8 playlist seen on this page (don't downgrade to a variant or mp4)
         if (existing != null && existing.toLowerCase(Locale.ROOT).contains(".m3u8")) {
             return;
         }
@@ -1516,54 +1881,54 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void applyDesktopSetting(WebSettings ws, boolean desktop) {
-        if (desktop) {
-            ws.setUserAgentString(DESKTOP_UA);
-            ws.setUseWideViewPort(true);
-            ws.setLoadWithOverviewMode(true);
-        } else {
-            ws.setUserAgentString(null);
-        }
-    }
-
-    private String loadPickerJs() {
-        if (cachedPickerJs != null) return cachedPickerJs;
-        cachedPickerJs = readAssetText("picker.js");
-        return cachedPickerJs;
-    }
-
-    private String loadAssetJs(String name) {
-        if ("video.js".equals(name)) {
-            if (cachedVideoJs == null) cachedVideoJs = readAssetText(name);
-            return cachedVideoJs;
-        }
-        if ("MediaSessionAPI.js".equals(name)) {
-            if (cachedMediaSessionJs == null) cachedMediaSessionJs = readAssetText(name);
-            return cachedMediaSessionJs;
-        }
-        return readAssetText(name);
-    }
-
-    private String readAssetText(String name) {
-        try (InputStream in = getAssets().open(name);
-             BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line).append('\n');
-            return sb.toString();
-        } catch (Throwable t) {
-            Log.e(TAG, name + " missing", t);
+    private static String extractHost(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try {
+            Uri u = Uri.parse(url);
+            return u.getHost() != null ? u.getHost() : "";
+        } catch (Throwable ignored) {
             return "";
         }
     }
 
-    private static String unquoteJsString(String val) {
-        if (val == null || val.equals("null")) return "";
-        try {
-            return new JSONObject("{\"v\":" + val + "}").optString("v", "");
-        } catch (Throwable t) {
-            return val.replaceAll("^\"|\"$", "");
+    private static String parseDnField(String dn, String key) {
+        if (dn == null) return "";
+        Matcher m = Pattern.compile("(?:^|,)\\s*" + key + "=([^,]+)").matcher(dn);
+        return m.find() ? m.group(1).trim() : "";
+    }
+
+    private static String headerIgnoreCase(Map<String, String> headers, String name) {
+        if (headers == null || name == null) return "";
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) {
+                return e.getValue() != null ? e.getValue() : "";
+            }
         }
+        return "";
+    }
+
+    private static String guessFileName(String url, String contentDisposition, String mime) {
+        if (contentDisposition != null && !contentDisposition.isEmpty()) {
+            Matcher m = Pattern.compile("filename\\*?=(?:UTF-8''|\"?)([^\";]+)", Pattern.CASE_INSENSITIVE)
+                    .matcher(contentDisposition);
+            if (m.find()) {
+                try {
+                    String f = URLDecoder.decode(m.group(1).trim(), "UTF-8");
+                    if (!f.isEmpty()) return f;
+                } catch (Throwable ignored) {}
+            }
+        }
+        try {
+            String path = Uri.parse(url).getLastPathSegment();
+            if (path != null && !path.isEmpty() && !path.equals("/")) {
+                return path;
+            }
+        } catch (Throwable ignored) {}
+        if (mime != null && mime.contains("/")) {
+            String sub = mime.substring(mime.indexOf('/') + 1).replaceAll("[^a-zA-Z0-9]", "");
+            if (!sub.isEmpty()) return "download." + sub;
+        }
+        return "download.bin";
     }
 
     private static String httpGetString(String urlStr, int timeoutMs) throws Exception {
@@ -1571,7 +1936,7 @@ public class MainActivity extends Activity {
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);
         conn.setInstanceFollowRedirects(true);
-        conn.setRequestProperty("User-Agent", "HoloBrowser/2.0");
+        conn.setRequestProperty("User-Agent", "HoloBrowser/2.1 Gecko");
         try {
             int code = conn.getResponseCode();
             if (code >= 400) throw new Exception("HTTP " + code);

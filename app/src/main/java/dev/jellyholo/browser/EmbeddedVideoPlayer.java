@@ -11,7 +11,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import android.view.Surface;
-import android.webkit.CookieManager;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -151,7 +150,7 @@ public final class EmbeddedVideoPlayer {
                 }
                 if (sourceUrl.startsWith("http://") || sourceUrl.startsWith("https://")) {
                     Map<String, String> headers = new HashMap<>();
-                    headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36");
+                    headers.put("User-Agent", "Mozilla/5.0 (Android 15; Mobile; rv:161.0) Gecko/161.0 Firefox/161.0");
                     if (pageUrl != null && (pageUrl.startsWith("http://") || pageUrl.startsWith("https://"))) {
                         headers.put("Referer", pageUrl);
                         try {
@@ -161,10 +160,6 @@ public final class EmbeddedVideoPlayer {
                             }
                         } catch (Throwable ignored) {}
                     }
-                    try {
-                        String ck = CookieManager.getInstance().getCookie(sourceUrl);
-                        if (ck != null && !ck.isEmpty()) headers.put("Cookie", ck);
-                    } catch (Throwable ignored) {}
                     p.setDataSource(ctx, Uri.parse(sourceUrl), headers);
                 } else {
                     String path = sourceUrl.startsWith("file://") ? Uri.parse(sourceUrl).getPath() : sourceUrl;
