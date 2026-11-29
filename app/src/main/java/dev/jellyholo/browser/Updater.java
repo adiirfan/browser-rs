@@ -43,7 +43,7 @@ final class Updater {
 
     static String myVersion(Context c) {
         try { return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName; }
-        catch (Exception e) { return "2.1.3"; }
+        catch (Exception e) { return "2.1.4"; }
     }
 
     private static boolean isGeckoBuild() {
