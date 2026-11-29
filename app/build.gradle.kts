@@ -47,4 +47,6 @@ dependencies {
     // Certificate verifier JNI companion required by libjellytorrent.so (rustls-platform-verifier-android 0.2.0)
     implementation("org.rustls:rustls-platform-verifier:0.2.0")
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.1.10")
+    // AndroidX WebKit Multi-Profile API for true cookie/storage isolation in Private/Incognito tabs
+    implementation("androidx.webkit:webkit:1.12.1")
 }

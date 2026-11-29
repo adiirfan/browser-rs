@@ -55,6 +55,11 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import androidx.webkit.Profile;
+import androidx.webkit.ProfileStore;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -70,8 +75,10 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -86,6 +93,7 @@ public class MainActivity extends Activity {
     static { System.loadLibrary("holobrowser"); }
 
     private static final String TAG = "HoloBrowser";
+    private static final String INCOGNITO_PROFILE = "incognito";
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     private static final int REQ_FILE_CHOOSER = 201;
@@ -93,6 +101,7 @@ public class MainActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService netPool = Executors.newFixedThreadPool(4);
     private final Map<Long, WebView> webViews = new HashMap<>();
+    private final Set<Long> incognitoTabs = new HashSet<>();
     private final ConcurrentHashMap<Long, String> pageUrls = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, String> sniffedStreams = new ConcurrentHashMap<>();
 
@@ -146,6 +155,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Scrub any leftover incognito WebView profile from a prior crashed/killed session.
+        wipeIncognitoProfile();
         float density = getResources().getDisplayMetrics().density;
 
         root = new FrameLayout(this);
@@ -454,6 +465,8 @@ public class MainActivity extends Activity {
             wv.destroy();
         }
         webViews.clear();
+        incognitoTabs.clear();
+        wipeIncognitoProfile();
         netPool.shutdownNow();
         super.onDestroy();
     }
@@ -485,9 +498,65 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void applyIncognitoProfile(WebView wv) {
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                WebViewCompat.setProfile(wv, INCOGNITO_PROFILE);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "setProfile(incognito) failed: " + t.getMessage());
+        }
+    }
+
+    private CookieManager cookieManagerFor(WebView wv, boolean incognito) {
+        try {
+            if (incognito && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                Profile p = WebViewCompat.getProfile(wv);
+                if (p != null) return p.getCookieManager();
+            }
+        } catch (Throwable ignored) {}
+        return CookieManager.getInstance();
+    }
+
+    private void wipeIncognitoProfile() {
+        try {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return;
+            ProfileStore store = ProfileStore.getInstance();
+            Profile p = store.getProfile(INCOGNITO_PROFILE);
+            if (p != null) {
+                try {
+                    CookieManager icm = p.getCookieManager();
+                    icm.removeAllCookies(null);
+                    icm.flush();
+                } catch (Throwable ignored) {}
+                try {
+                    p.getWebStorage().deleteAllData();
+                } catch (Throwable ignored) {}
+                try {
+                    p.getGeolocationPermissions().clearAll();
+                } catch (Throwable ignored) {}
+            }
+            if (incognitoTabs.isEmpty()) {
+                try {
+                    store.deleteProfile(INCOGNITO_PROFILE);
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "wipeIncognitoProfile failed: " + t.getMessage());
+        }
+    }
+
     public void onCreateWebView(long tabId, boolean incognito, boolean desktop, String url) {
         main.post(() -> {
+            if (incognito && incognitoTabs.isEmpty()) {
+                wipeIncognitoProfile();
+            }
             WebView wv = new WebView(this);
+            // Must attach isolated WebView profile BEFORE any WebSettings/navigation calls!
+            if (incognito) {
+                applyIncognitoProfile(wv);
+                incognitoTabs.add(tabId);
+            }
             wv.setBackgroundColor(Color.parseColor("#0C0C0C"));
             wv.setLayoutParams(new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -532,13 +601,20 @@ public class MainActivity extends Activity {
         main.post(() -> {
             clearWebMediaSessionIfOwned(tabId);
             WebView wv = webViews.remove(tabId);
+            boolean wasIncognito = incognitoTabs.remove(tabId);
             pageUrls.remove(tabId);
             sniffedStreams.remove(tabId);
             if (wv != null) {
                 webContainer.removeView(wv);
                 wv.stopLoading();
                 wv.clearHistory();
+                if (wasIncognito) {
+                    wv.clearCache(true);
+                }
                 wv.destroy();
+            }
+            if (wasIncognito && incognitoTabs.isEmpty()) {
+                wipeIncognitoProfile();
             }
         });
     }
@@ -607,11 +683,12 @@ public class MainActivity extends Activity {
             settingThirdPartyCookies = thirdPartyCookies;
             settingForceDark = forceDark;
             settingDnt = dnt;
-            CookieManager cm = CookieManager.getInstance();
-            for (WebView wv : webViews.values()) {
+            for (Map.Entry<Long, WebView> e : webViews.entrySet()) {
+                boolean isIncog = incognitoTabs.contains(e.getKey());
+                WebView wv = e.getValue();
                 WebSettings ws = wv.getSettings();
                 ws.setJavaScriptEnabled(js);
-                cm.setAcceptThirdPartyCookies(wv, thirdPartyCookies);
+                cookieManagerFor(wv, isIncog).setAcceptThirdPartyCookies(wv, !isIncog && thirdPartyCookies);
                 if (Build.VERSION.SDK_INT >= 33) {
                     ws.setAlgorithmicDarkeningAllowed(forceDark);
                 }
@@ -942,6 +1019,7 @@ public class MainActivity extends Activity {
                 CookieManager cm = CookieManager.getInstance();
                 cm.removeAllCookies(null);
                 cm.flush();
+                wipeIncognitoProfile();
             }
         });
     }
@@ -1313,9 +1391,11 @@ public class MainActivity extends Activity {
     // --- WebView Setup ---
 
     private void configureWebView(WebView wv, long tabId, boolean incognito, boolean desktop) {
+        boolean hasIsolatedProfile = incognito && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
         WebSettings ws = wv.getSettings();
         ws.setJavaScriptEnabled(settingJs);
-        ws.setDomStorageEnabled(!incognito);
+        // With an isolated incognito profile, DOM storage is strictly scoped to that profile and wiped on close.
+        ws.setDomStorageEnabled(!incognito || hasIsolatedProfile);
         ws.setDatabaseEnabled(!incognito);
         ws.setBuiltInZoomControls(true);
         ws.setDisplayZoomControls(false);
@@ -1327,13 +1407,14 @@ public class MainActivity extends Activity {
         ws.setSupportMultipleWindows(true);
         if (incognito) {
             ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
+            ws.setSaveFormData(false);
         }
         if (Build.VERSION.SDK_INT >= 33) {
             ws.setAlgorithmicDarkeningAllowed(settingForceDark);
         }
         applyDesktopSetting(ws, desktop);
 
-        CookieManager cm = CookieManager.getInstance();
+        CookieManager cm = cookieManagerFor(wv, incognito);
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(wv, !incognito && settingThirdPartyCookies);
 
@@ -1550,6 +1631,9 @@ public class MainActivity extends Activity {
                 }
                 String from = pageUrls.getOrDefault(tabId, "");
                 WebView tempWv = new WebView(MainActivity.this);
+                if (incognito) {
+                    applyIncognitoProfile(tempWv);
+                }
                 tempWv.getSettings().setJavaScriptEnabled(settingJs);
                 final boolean[] handled = { false };
                 Runnable cleanup = () -> {
