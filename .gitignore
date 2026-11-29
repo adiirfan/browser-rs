@@ -7,13 +7,16 @@
 /captures
 .externalNativeBuild
 
-# Jelly Holo build outputs
+# Rust workspace & Android build outputs
+/target/
+/app/build/
 /app/src/main/jniLibs/
 /blocker/target/
 /blocker/lists/
 
 # yt-dlp build inputs and outputs
 /ytdlp/cache/
+/ytdlp/prebuilt/
 /app/src/main/assets/ytdlp/
 /torrent/target/
 /app/src/main/assets/licenses.html

@@ -7,6 +7,7 @@ use adblock::lists::ParseOptions;
 use adblock::request::Request;
 use adblock::{Engine, FilterSet};
 
+#[cfg(feature = "legacy-jni")]
 mod jni;
 pub mod remux;
 

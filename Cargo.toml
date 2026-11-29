@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "blocker",
+    "crates/core",
+    "crates/draw",
+    "crates/platform",
+    "crates/app",
+]
+exclude = [
+    "torrent",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

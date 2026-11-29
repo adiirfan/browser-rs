@@ -5,7 +5,10 @@
 
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, Write};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::path::Path;
 
 use super::mp4::{Format, Track, Writer};
@@ -84,7 +87,19 @@ impl Reader {
 
     fn read(&self, from: u64, to: u64) -> io::Result<Vec<u8>> {
         let mut b = vec![0u8; (to - from) as usize];
+        #[cfg(unix)]
         self.file.read_exact_at(&mut b, from)?;
+        #[cfg(windows)]
+        {
+            let mut off = 0usize;
+            while off < b.len() {
+                let n = self.file.seek_read(&mut b[off..], from + off as u64)?;
+                if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+                }
+                off += n;
+            }
+        }
         Ok(b)
     }
 

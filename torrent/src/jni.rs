@@ -57,7 +57,7 @@ fn ok(f: impl FnOnce() -> anyhow::Result<()>) -> bool {
 
 /// Lets the engine check HTTPS certificates with Android's own checker.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeInit(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeInit(
     env: JNIEnv,
     _class: JClass,
     context: JObject,
@@ -80,7 +80,7 @@ pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeInit
 
 /// Starts the engine (stopping any running one). Answers null, or why it couldn't.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeStart(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeStart(
     mut env: JNIEnv,
     _class: JClass,
     folder: JString,
@@ -128,12 +128,12 @@ fn stop_running() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeStop(_env: JNIEnv, _class: JClass) {
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeStop(_env: JNIEnv, _class: JClass) {
     let _ = catch_unwind(stop_running);
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeAddMagnet(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeAddMagnet(
     mut env: JNIEnv,
     _class: JClass,
     uri: JString,
@@ -144,7 +144,7 @@ pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeAddM
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeAddUrl(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeAddUrl(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -155,7 +155,7 @@ pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeAddU
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeAddBytes(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeAddBytes(
     mut env: JNIEnv,
     _class: JClass,
     bytes: JByteArray,
@@ -166,7 +166,7 @@ pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeAddB
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativePause(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativePause(
     _env: JNIEnv,
     _class: JClass,
     id: jint,
@@ -175,7 +175,7 @@ pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativePaus
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeResume(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeResume(
     _env: JNIEnv,
     _class: JClass,
     id: jint,
@@ -184,7 +184,7 @@ pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeResu
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeRemove(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeRemove(
     _env: JNIEnv,
     _class: JClass,
     id: jint,
@@ -194,7 +194,7 @@ pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeRemo
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeSelectFiles(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeSelectFiles(
     env: JNIEnv,
     _class: JClass,
     id: jint,
@@ -210,7 +210,7 @@ pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeSele
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeSetLimits(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeSetLimits(
     _env: JNIEnv,
     _class: JClass,
     down: jint,
@@ -223,7 +223,7 @@ pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeSetL
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeListenPort(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeListenPort(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
@@ -231,7 +231,7 @@ pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeList
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lineageos_jelly_torrent_NativeTorrent_nativeStats(
+pub extern "system" fn Java_dev_jellyholo_browser_NativeTorrent_nativeStats(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {

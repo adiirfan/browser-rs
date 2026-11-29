@@ -1,0 +1,1681 @@
+package dev.jellyholo.browser;
+
+import android.app.Activity;
+import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.net.http.SslCertificate;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.util.Base64;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Thin zero-dependency Android host for Holo Browser v2.0:
+ * - Full-screen Rust OpenGL ES 3.0 SurfaceView (Dark Holo chrome, tabs, bookmarks, history, downloads, adblock, settings)
+ * - System Chromium WebView instances positioned cleanly inside the viewport between top/bottom Holo bars
+ * - In-process Rust adblock-rust engine + Element Picker + Downloads + SSL Inspector
+ */
+public class MainActivity extends Activity {
+    static { System.loadLibrary("holobrowser"); }
+
+    private static final String TAG = "HoloBrowser";
+    private static final String DESKTOP_UA =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    private static final int REQ_FILE_CHOOSER = 201;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService netPool = Executors.newFixedThreadPool(4);
+    private final Map<Long, WebView> webViews = new HashMap<>();
+    private final ConcurrentHashMap<Long, String> pageUrls = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, String> sniffedStreams = new ConcurrentHashMap<>();
+
+    private FrameLayout root;
+    private TextureView glView;
+    private Surface glSurface = null;
+    private FrameLayout webContainer;
+    private FrameLayout fullscreenContainer;
+    private EditText urlInput;
+    private EditText findInput;
+    private boolean wvVisible = false;
+    private boolean wvInteractive = false;
+    private int wvTopPx = 0;
+    private int wvBottomPx = 0;
+    private boolean passTouchToWebView = false;
+
+    private long activeTabId = -1;
+    private boolean suppressUrlWatch = false;
+    private boolean suppressFindWatch = false;
+    private boolean settingJs = true;
+    private boolean settingThirdPartyCookies = false;
+    private boolean settingForceDark = false;
+    private boolean settingDnt = true;
+
+    private String cachedPickerJs = null;
+    private String cachedVideoJs = null;
+    private String cachedMediaSessionJs = null;
+    private ValueCallback<Uri[]> fileUploadCallback = null;
+    private View customFullscreenView = null;
+    private WebChromeClient.CustomViewCallback customFullscreenCallback = null;
+
+    // v2.1: Lazy BitTorrent engine, yt-dlp helper, and MediaSession controller
+    private final Object torrentLock = new Object();
+    private volatile boolean torrentStarted = false;
+    private volatile boolean torrentPolling = false;
+    private File torrentDownloadDir = null;
+    private YtDlpHelper ytdlp;
+    private MediaSessionHelper mediaSession;
+    private EmbeddedVideoPlayer embeddedPlayer;
+    private volatile long activeVideoTabId = -1;
+    private int prePlayerOrientation = Configuration.ORIENTATION_UNDEFINED;
+    private boolean playerRotated = false;
+    private boolean inPlayerSession = false;
+    private final Runnable unlockOrientationTask = () -> {
+        if (!inPlayerSession) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        float density = getResources().getDisplayMetrics().density;
+
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Color.parseColor("#0C0C0C"));
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets i = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars()
+                                | android.view.WindowInsets.Type.displayCutout());
+                nativeInsets(i.top, i.bottom);
+            } else {
+                nativeInsets(insets.getStableInsetTop(), insets.getStableInsetBottom());
+            }
+            return v.onApplyWindowInsets(insets);
+        });
+
+        // 1. WebView container sits underneath the transparent Rust GL overlay so
+        //    menus, dialogs, and toasts float smoothly over the live webpage!
+        webContainer = new FrameLayout(this);
+        webContainer.setBackgroundColor(Color.parseColor("#000000"));
+        webContainer.setVisibility(View.GONE);
+        root.addView(webContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 2. Full-screen transparent Rust OpenGL ES 3.0 TextureView overlay
+        glView = new TextureView(this) {
+            @Override
+            public boolean onTouchEvent(MotionEvent ev) {
+                int act = ev.getActionMasked();
+                if (act == MotionEvent.ACTION_DOWN) {
+                    float y = ev.getY();
+                    int h = root.getHeight();
+                    if (wvVisible && wvInteractive && y >= wvTopPx && y <= h - wvBottomPx) {
+                        passTouchToWebView = true;
+                        return false;
+                    }
+                    passTouchToWebView = false;
+                } else if (passTouchToWebView) {
+                    if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                        passTouchToWebView = false;
+                    }
+                    return false;
+                }
+                int kind = -1;
+                if (act == MotionEvent.ACTION_DOWN) kind = 0;
+                else if (act == MotionEvent.ACTION_MOVE) kind = 1;
+                else if (act == MotionEvent.ACTION_UP) kind = 2;
+                else if (act == MotionEvent.ACTION_CANCEL) kind = 3;
+                if (kind >= 0) {
+                    nativeTouch(kind, ev.getX(), ev.getY());
+                    return true;
+                }
+                return super.onTouchEvent(ev);
+            }
+        };
+        glView.setOpaque(false);
+        glView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        glView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
+                if (glSurface != null) {
+                    try { glSurface.release(); } catch (Throwable ignored) {}
+                }
+                glSurface = new Surface(st);
+                nativeSurfaceReady(glSurface);
+            }
+            @Override
+            public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
+                if (glSurface != null && glSurface.isValid()) {
+                    nativeSurfaceReady(glSurface);
+                }
+            }
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+                nativeSurfaceDestroyed();
+                if (glSurface != null) {
+                    try { glSurface.release(); } catch (Throwable ignored) {}
+                    glSurface = null;
+                }
+                return true;
+            }
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture st) {}
+        });
+        root.addView(glView);
+
+        // 3. Inline Dark Holo URL EditText (visible only during Screen::UrlEdit)
+        urlInput = createInlineInput(density, "Search or enter address", EditorInfo.IME_ACTION_GO,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        urlInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                if (!suppressUrlWatch) nativeUrlTextChanged(s.toString());
+            }
+        });
+        urlInput.setOnEditorActionListener((v, actionId, ev) -> {
+            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_SEARCH
+                    || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN)) {
+                nativeUrlSubmitted(urlInput.getText().toString());
+                return true;
+            }
+            return false;
+        });
+        root.addView(urlInput);
+
+        // 4. Inline Dark Holo Find-in-Page EditText
+        findInput = createInlineInput(density, "Find on page...", EditorInfo.IME_ACTION_SEARCH,
+                InputType.TYPE_CLASS_TEXT);
+        findInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                if (!suppressFindWatch) nativeFindTextChanged(s.toString());
+            }
+        });
+        root.addView(findInput);
+
+        // 5. Fullscreen HTML5 video container
+        fullscreenContainer = new FrameLayout(this);
+        fullscreenContainer.setBackgroundColor(Color.BLACK);
+        fullscreenContainer.setVisibility(View.GONE);
+        root.addView(fullscreenContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        setContentView(root);
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    this::handleBackPressed);
+        }
+
+        ytdlp = new YtDlpHelper(this);
+        mediaSession = new MediaSessionHelper(this, new MediaSessionHelper.ControlListener() {
+            @Override public void onTogglePlay() {
+                if (embeddedPlayer != null && embeddedPlayer.isActive()) embeddedPlayer.togglePlay();
+                else sendActiveVideoCmd("{\"cmd\":\"toggle\"}");
+            }
+            @Override public void onSeekBy(int deltaSec) {
+                if (embeddedPlayer != null && embeddedPlayer.isActive()) embeddedPlayer.seekBy(deltaSec * 1000L);
+                else sendActiveVideoCmd("{\"cmd\":\"seekBy\",\"s\":" + deltaSec + "}");
+            }
+            @Override public void onSeekTo(long posMs) {
+                if (embeddedPlayer != null && embeddedPlayer.isActive()) embeddedPlayer.seekTo(posMs);
+                else sendActiveVideoCmd("{\"cmd\":\"seekTo\",\"t\":" + (posMs / 1000.0) + "}");
+            }
+        });
+        embeddedPlayer = new EmbeddedVideoPlayer(this, new EmbeddedVideoPlayer.Listener() {
+            @Override public void onFrameAvailable() {
+                nativeVideoFrameAvailable();
+            }
+            @Override public void onStatus(boolean playing, long posMs, long durMs, int vw, int vh, String error) {
+                nativePlayerStatus(playing, posMs, durMs, vw, vh, error != null ? error : "");
+                if (mediaSession != null && embeddedPlayer.isActive() && (error == null || error.isEmpty())) {
+                    mediaSession.update(embeddedPlayer.currentTitle(), embeddedPlayer.currentHost(),
+                            playing, posMs, durMs, embeddedPlayer.currentSpeed());
+                }
+            }
+            @Override public void onCompleted() {
+                nativePlayerCompleted();
+            }
+        });
+
+        String initialUrl = extractIntentUrl(getIntent());
+        nativeInit(this, getFilesDir().getAbsolutePath(), density, initialUrl);
+    }
+
+    private EditText createInlineInput(float d, String hint, int imeAction, int inputType) {
+        EditText et = new EditText(this);
+        et.setSingleLine(true);
+        et.setHint(hint);
+        et.setHintTextColor(Color.parseColor("#8A8A8A"));
+        et.setTextColor(Color.parseColor("#F5F5F5"));
+        et.setTextSize(15f);
+        et.setInputType(inputType);
+        et.setImeOptions(imeAction | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        et.setPadding((int) (10 * d), 0, (int) (10 * d), 0);
+        et.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#222222"));
+        bg.setCornerRadius(3 * d);
+        bg.setStroke((int) Math.max(1, d), Color.parseColor("#33B5E5"));
+        et.setBackground(bg);
+        et.setVisibility(View.GONE);
+        return et;
+    }
+
+    private String extractIntentUrl(Intent intent) {
+        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
+            return intent.getData().toString();
+        }
+        return "";
+    }
+
+    private void handleBackPressed() {
+        if (customFullscreenView != null && customFullscreenCallback != null) {
+            customFullscreenCallback.onCustomViewHidden();
+            return;
+        }
+        nativeBack();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        handleBackPressed();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String url = extractIntentUrl(intent);
+        if (!url.isEmpty()) nativeNewIntentUrl(url);
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        nativeAppBackground();
+    }
+
+    @Override
+    protected void onDestroy() {
+        torrentPolling = false;
+        if (embeddedPlayer != null) embeddedPlayer.release();
+        if (mediaSession != null) mediaSession.release();
+        if (torrentStarted) {
+            try { NativeTorrent.nativeStop(); } catch (Throwable ignored) {}
+            torrentStarted = false;
+        }
+        nativeSurfaceDestroyed();
+        if (glSurface != null) {
+            try { glSurface.release(); } catch (Throwable ignored) {}
+            glSurface = null;
+        }
+        for (WebView wv : webViews.values()) {
+            wv.stopLoading();
+            wv.destroy();
+        }
+        webViews.clear();
+        netPool.shutdownNow();
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_FILE_CHOOSER && fileUploadCallback != null) {
+            Uri[] result = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+            fileUploadCallback.onReceiveValue(result);
+            fileUploadCallback = null;
+        }
+    }
+
+    // --- Callbacks invoked from Rust GL thread via JNI ---
+
+    public void onSyncWebViewLayout(boolean visible, boolean interactive, int topPx, int bottomPx) {
+        main.post(() -> {
+            wvVisible = visible;
+            wvInteractive = interactive;
+            wvTopPx = Math.max(0, topPx);
+            wvBottomPx = Math.max(0, bottomPx);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            lp.topMargin = wvTopPx;
+            lp.bottomMargin = wvBottomPx;
+            webContainer.setLayoutParams(lp);
+            webContainer.setVisibility(visible && customFullscreenView == null ? View.VISIBLE : View.GONE);
+        });
+    }
+
+    public void onCreateWebView(long tabId, boolean incognito, boolean desktop, String url) {
+        main.post(() -> {
+            WebView wv = new WebView(this);
+            wv.setBackgroundColor(Color.parseColor("#0C0C0C"));
+            wv.setLayoutParams(new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            configureWebView(wv, tabId, incognito, desktop);
+            webViews.put(tabId, wv);
+            webContainer.addView(wv);
+            boolean isAct = tabId == activeTabId;
+            wv.setVisibility(isAct ? View.VISIBLE : View.GONE);
+            if (!isAct) {
+                wv.onPause();
+            }
+            if (url != null && !url.isEmpty()) {
+                pageUrls.put(tabId, url);
+                loadUrlWithHeaders(wv, url);
+            }
+        });
+    }
+
+    public void onSwitchWebView(long tabId) {
+        main.post(() -> {
+            activeTabId = tabId;
+            for (Map.Entry<Long, WebView> e : webViews.entrySet()) {
+                boolean isAct = e.getKey() == tabId;
+                e.getValue().setVisibility(isAct ? View.VISIBLE : View.GONE);
+                if (isAct) e.getValue().onResume();
+                else e.getValue().onPause();
+            }
+        });
+    }
+
+    public void onCloseWebView(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.remove(tabId);
+            pageUrls.remove(tabId);
+            sniffedStreams.remove(tabId);
+            if (wv != null) {
+                webContainer.removeView(wv);
+                wv.stopLoading();
+                wv.clearHistory();
+                wv.destroy();
+            }
+        });
+    }
+
+    public void onLoadUrl(long tabId, String url) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null) {
+                pageUrls.put(tabId, url);
+                loadUrlWithHeaders(wv, url);
+            }
+        });
+    }
+
+    private void loadUrlWithHeaders(WebView wv, String url) {
+        if (settingDnt) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("DNT", "1");
+            wv.loadUrl(url, headers);
+        } else {
+            wv.loadUrl(url);
+        }
+    }
+
+    public void onGoBack(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null && wv.canGoBack()) wv.goBack();
+        });
+    }
+
+    public void onGoForward(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null && wv.canGoForward()) wv.goForward();
+        });
+    }
+
+    public void onReload(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null) wv.reload();
+        });
+    }
+
+    public void onStopLoading(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null) wv.stopLoading();
+        });
+    }
+
+    public void onSetDesktopMode(long tabId, boolean enabled) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null) {
+                applyDesktopSetting(wv.getSettings(), enabled);
+                wv.reload();
+            }
+        });
+    }
+
+    public void onApplyWebSettings(boolean js, boolean thirdPartyCookies, boolean forceDark, boolean dnt) {
+        main.post(() -> {
+            settingJs = js;
+            settingThirdPartyCookies = thirdPartyCookies;
+            settingForceDark = forceDark;
+            settingDnt = dnt;
+            CookieManager cm = CookieManager.getInstance();
+            for (WebView wv : webViews.values()) {
+                WebSettings ws = wv.getSettings();
+                ws.setJavaScriptEnabled(js);
+                cm.setAcceptThirdPartyCookies(wv, thirdPartyCookies);
+                if (Build.VERSION.SDK_INT >= 33) {
+                    ws.setAlgorithmicDarkeningAllowed(forceDark);
+                }
+            }
+        });
+    }
+
+    public void onCaptureTabThumb(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv == null || wv.getWidth() <= 0 || wv.getHeight() <= 0) return;
+            try {
+                int vw = wv.getWidth();
+                int vh = Math.min(wv.getHeight(), vw);
+                float scale = 256f / Math.max(1, vw);
+                Bitmap bmp = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888);
+                Canvas c = new Canvas(bmp);
+                c.drawColor(Color.parseColor("#141414"));
+                c.scale(scale, scale);
+                c.translate(-wv.getScrollX(), -wv.getScrollY());
+                wv.draw(c);
+                ByteBuffer buf = ByteBuffer.allocate(256 * 256 * 4);
+                bmp.copyPixelsToBuffer(buf);
+                bmp.recycle();
+                nativeTabThumb(tabId, buf.array());
+            } catch (Throwable t) {
+                Log.w(TAG, "thumb capture failed", t);
+            }
+        });
+    }
+
+    public void onShowUrlInput(boolean show, String initialText, boolean selectAll,
+                               int topPx, int heightPx, int leftPx, int rightPx) {
+        main.post(() -> {
+            if (show) {
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Math.max(48, heightPx));
+                lp.topMargin = Math.max(0, topPx);
+                lp.leftMargin = Math.max(0, leftPx);
+                lp.rightMargin = Math.max(0, rightPx);
+                urlInput.setLayoutParams(lp);
+                suppressUrlWatch = true;
+                urlInput.setText(initialText);
+                suppressUrlWatch = false;
+                urlInput.setVisibility(View.VISIBLE);
+                urlInput.requestFocus();
+                if (selectAll && initialText != null && !initialText.isEmpty()) {
+                    urlInput.selectAll();
+                } else {
+                    urlInput.setSelection(urlInput.getText().length());
+                }
+                showKeyboard(urlInput);
+            } else {
+                hideKeyboard(urlInput);
+                urlInput.clearFocus();
+                urlInput.setVisibility(View.GONE);
+            }
+        });
+    }
+
+    public void onShowFindInput(boolean show, String initialText,
+                                int topPx, int heightPx, int leftPx, int rightPx) {
+        main.post(() -> {
+            if (show) {
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Math.max(48, heightPx));
+                lp.gravity = Gravity.TOP;
+                lp.topMargin = Math.max(0, topPx);
+                lp.leftMargin = Math.max(0, leftPx);
+                lp.rightMargin = Math.max(0, rightPx);
+                findInput.setLayoutParams(lp);
+                suppressFindWatch = true;
+                findInput.setText(initialText);
+                suppressFindWatch = false;
+                findInput.setVisibility(View.VISIBLE);
+                findInput.requestFocus();
+                showKeyboard(findInput);
+            } else {
+                hideKeyboard(findInput);
+                findInput.clearFocus();
+                findInput.setVisibility(View.GONE);
+            }
+        });
+    }
+
+    public void onFindInPage(long tabId, String query) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv == null) return;
+            if (query == null || query.isEmpty()) {
+                wv.clearMatches();
+                nativeFindResults(0, 0);
+            } else {
+                wv.findAllAsync(query);
+            }
+        });
+    }
+
+    public void onFindNext(long tabId, boolean forward) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null) wv.findNext(forward);
+        });
+    }
+
+    public void onClearFind(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null) wv.clearMatches();
+        });
+    }
+
+    public void onStartElementPicker(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv == null) return;
+            String js = loadPickerJs();
+            if (!js.isEmpty()) {
+                wv.evaluateJavascript(js + "\nwindow.__jhPicker && window.__jhPicker.start();", null);
+            }
+        });
+    }
+
+    public void onPickerBigger(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null) wv.evaluateJavascript("window.__jhPicker && window.__jhPicker.bigger();", null);
+        });
+    }
+
+    public void onPickerSmaller(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null) wv.evaluateJavascript("window.__jhPicker && window.__jhPicker.smaller();", null);
+        });
+    }
+
+    public void onPickerCommit(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv == null) return;
+            wv.evaluateJavascript("window.__jhPicker ? window.__jhPicker.selector() : ''", val -> {
+                String sel = unquoteJsString(val);
+                wv.evaluateJavascript("window.__jhPicker && window.__jhPicker.stop();", null);
+                nativePickerCommitted(sel);
+            });
+        });
+    }
+
+    public void onStopElementPicker(long tabId) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null) wv.evaluateJavascript("window.__jhPicker && window.__jhPicker.stop();", null);
+        });
+    }
+
+    public void onInjectHideCss(long tabId, String css) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null && css != null && !css.isEmpty()) {
+                injectCss(wv, css);
+            }
+        });
+    }
+
+    private void injectCss(WebView wv, String css) {
+        String b64 = Base64.encodeToString(css.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+        String js = "(()=>{var s=document.getElementById('__hb_hide');"
+                + "if(!s){s=document.createElement('style');s.id='__hb_hide';"
+                + "(document.head||document.documentElement).appendChild(s);}"
+                + "s.textContent=atob('" + b64 + "');})();";
+        wv.evaluateJavascript(js, null);
+    }
+
+    public void onFetchSuggestions(String query, String engineUrl) {
+        netPool.execute(() -> {
+            try {
+                String body = httpGetString(engineUrl, 4500);
+                if (body != null) nativeSuggestionsLoaded(query, body);
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    public void onUpdateBlockLists(String idsJoined, String urlsJoined) {
+        netPool.execute(() -> {
+            String[] ids = idsJoined.isEmpty() ? new String[0] : idsJoined.split("\n");
+            String[] urls = urlsJoined.isEmpty() ? new String[0] : urlsJoined.split("\n");
+            int n = Math.min(ids.length, urls.length);
+            String[] bodies = new String[n];
+            String[] errs = new String[n];
+            for (int i = 0; i < n; i++) {
+                try {
+                    String txt = httpGetString(urls[i], 15000);
+                    if (txt != null && !txt.isEmpty()) {
+                        bodies[i] = txt;
+                        errs[i] = "";
+                    } else {
+                        bodies[i] = "";
+                        errs[i] = "Empty response";
+                    }
+                } catch (Throwable t) {
+                    bodies[i] = "";
+                    errs[i] = t.getMessage() != null ? t.getMessage() : "Network error";
+                }
+            }
+            nativeCompileBlockLists(ids, bodies, errs);
+        });
+    }
+
+    public void onStartDownload(long id, String urlStr, String filename, String mime) {
+        netPool.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(urlStr);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                conn.setInstanceFollowRedirects(true);
+                String cookies = CookieManager.getInstance().getCookie(urlStr);
+                if (cookies != null) conn.setRequestProperty("Cookie", cookies);
+                conn.connect();
+                int code = conn.getResponseCode();
+                if (code >= 400) {
+                    nativeDownloadProgress(id, 0, 0, "", 2, "HTTP " + code);
+                    return;
+                }
+                long total = conn.getContentLengthLong();
+                if (total < 0) total = 0;
+                File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (!dlDir.exists()) dlDir.mkdirs();
+                File dst = uniqueFile(dlDir, filename);
+
+                long done = 0;
+                long lastReport = 0;
+                try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(dst)) {
+                    byte[] buf = new byte[16384];
+                    int r;
+                    while ((r = in.read(buf)) != -1) {
+                        out.write(buf, 0, r);
+                        done += r;
+                        long now = System.currentTimeMillis();
+                        if (now - lastReport > 180) {
+                            lastReport = now;
+                            nativeDownloadProgress(id, done, total, dst.getAbsolutePath(), 0, "");
+                        }
+                    }
+                }
+                MediaScannerConnection.scanFile(this, new String[]{dst.getAbsolutePath()},
+                        mime != null && !mime.isEmpty() ? new String[]{mime} : null, null);
+                nativeDownloadProgress(id, done, Math.max(done, total), dst.getAbsolutePath(), 1, "");
+            } catch (Throwable t) {
+                nativeDownloadProgress(id, 0, 0, "", 2, t.getMessage() != null ? t.getMessage() : "Error");
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    public void onOpenDownload(String path, String mime) {
+        main.post(() -> {
+            try {
+                File f = resolveLocalFile(path);
+                if (!f.exists()) {
+                    nativeToast("File not found");
+                    return;
+                }
+                Uri uri = DownloadFileProvider.uriForFile(getPackageName() + ".downloads", f);
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(uri, (mime != null && !mime.isEmpty() && !mime.equals("*/*")) ? mime : "*/*");
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(Intent.createChooser(i, "Open with"));
+            } catch (Throwable t) {
+                nativeToast("No app to open file");
+            }
+        });
+    }
+
+    private File resolveTorrentDownloadDir() {
+        if (torrentDownloadDir != null) return torrentDownloadDir;
+        File pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        try {
+            if (!pub.exists()) pub.mkdirs();
+            File probe = new File(pub, ".holo_write_test");
+            try (FileOutputStream fos = new FileOutputStream(probe)) {
+                fos.write(1);
+            }
+            //noinspection ResultOfMethodCallIgnored
+            probe.delete();
+            torrentDownloadDir = pub;
+            return torrentDownloadDir;
+        } catch (Throwable ignored) {}
+        File appDl = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (appDl == null) appDl = new File(getFilesDir(), "downloads");
+        if (!appDl.exists()) appDl.mkdirs();
+        torrentDownloadDir = appDl;
+        return torrentDownloadDir;
+    }
+
+    private File resolveLocalFile(String path) {
+        if (path != null && path.startsWith("dl://")) {
+            return new File(resolveTorrentDownloadDir(), path.substring(5));
+        }
+        return new File(path != null ? path : "");
+    }
+
+    public void onShareText(String text) {
+        main.post(() -> {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_TEXT, text);
+            startActivity(Intent.createChooser(i, "Share"));
+        });
+    }
+
+    public void onCopyText(String text) {
+        main.post(() -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("URL", text));
+        });
+    }
+
+    public void onClearBrowserData(boolean cache, boolean cookies) {
+        main.post(() -> {
+            if (cache) {
+                for (WebView wv : webViews.values()) wv.clearCache(true);
+            }
+            if (cookies) {
+                CookieManager cm = CookieManager.getInstance();
+                cm.removeAllCookies(null);
+                cm.flush();
+            }
+        });
+    }
+
+    public void onCheckForUpdates() {
+        netPool.execute(() -> {
+            try {
+                String body = httpGetString("https://api.github.com/repos/adiirfan/browser-rs/releases/latest", 8000);
+                if (body == null) {
+                    nativeToast("Update check failed");
+                    return;
+                }
+                JSONObject o = new JSONObject(body);
+                String tag = o.optString("tag_name", "");
+                if (tag.isEmpty() || tag.equals("v2.1.0") || tag.equals("2.1.0")) {
+                    nativeToast("Holo Browser v2.1.0 is up to date");
+                } else {
+                    nativeToast("Latest release: " + tag);
+                }
+            } catch (Throwable t) {
+                nativeToast("Could not reach GitHub");
+            }
+        });
+    }
+
+    public void onShowPromptDialog(int kind, String title, String hint1, String val1, String hint2, String val2) {
+        main.post(() -> {
+            float d = getResources().getDisplayMetrics().density;
+            Dialog dlg = new Dialog(this);
+            dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            if (dlg.getWindow() != null) {
+                dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            }
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.parseColor("#161616"));
+            bg.setCornerRadius(4 * d);
+            bg.setStroke((int) Math.max(1, 1.5f * d), Color.parseColor("#33B5E5"));
+            box.setBackground(bg);
+            box.setMinimumWidth((int) (300 * d));
+
+            TextView tvTitle = new TextView(this);
+            tvTitle.setText(title);
+            tvTitle.setTextColor(Color.parseColor("#33B5E5"));
+            tvTitle.setTextSize(17f);
+            tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            tvTitle.setPadding((int) (18 * d), (int) (14 * d), (int) (18 * d), (int) (12 * d));
+            box.addView(tvTitle);
+
+            View div = new View(this);
+            div.setBackgroundColor(Color.parseColor("#33B5E5"));
+            box.addView(div, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) (2 * d)));
+
+            LinearLayout body = new LinearLayout(this);
+            body.setOrientation(LinearLayout.VERTICAL);
+            body.setPadding((int) (16 * d), (int) (14 * d), (int) (16 * d), (int) (14 * d));
+
+            EditText e1 = makeHoloDialogInput(d, hint1, val1);
+            body.addView(e1);
+
+            EditText e2 = null;
+            if (hint2 != null && !hint2.isEmpty()) {
+                e2 = makeHoloDialogInput(d, hint2, val2);
+                LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp2.topMargin = (int) (10 * d);
+                body.addView(e2, lp2);
+            }
+            box.addView(body);
+
+            View bdiv = new View(this);
+            bdiv.setBackgroundColor(Color.parseColor("#2A2A2A"));
+            box.addView(bdiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) Math.max(1, d)));
+
+            LinearLayout btns = new LinearLayout(this);
+            btns.setOrientation(LinearLayout.HORIZONTAL);
+            TextView bCancel = makeHoloDialogButton(d, "CANCEL", "#BDBDBD");
+            TextView bOk = makeHoloDialogButton(d, "SAVE", "#33B5E5");
+            bCancel.setOnClickListener(v -> dlg.dismiss());
+            EditText finalE2 = e2;
+            bOk.setOnClickListener(v -> {
+                String a = e1.getText().toString().trim();
+                String b = finalE2 != null ? finalE2.getText().toString().trim() : "";
+                dlg.dismiss();
+                nativeDialogResult(kind, a, b);
+            });
+            btns.addView(bCancel, new LinearLayout.LayoutParams(0, (int) (46 * d), 1f));
+            View vdiv = new View(this);
+            vdiv.setBackgroundColor(Color.parseColor("#2A2A2A"));
+            btns.addView(vdiv, new LinearLayout.LayoutParams((int) Math.max(1, d), (int) (46 * d)));
+            btns.addView(bOk, new LinearLayout.LayoutParams(0, (int) (46 * d), 1f));
+            box.addView(btns);
+
+            dlg.setContentView(box);
+            dlg.show();
+        });
+    }
+
+    private EditText makeHoloDialogInput(float d, String hint, String value) {
+        EditText et = new EditText(this);
+        et.setSingleLine(true);
+        et.setHint(hint);
+        et.setText(value);
+        et.setHintTextColor(Color.parseColor("#808080"));
+        et.setTextColor(Color.parseColor("#F2F2F2"));
+        et.setTextSize(15f);
+        et.setPadding((int) (10 * d), (int) (10 * d), (int) (10 * d), (int) (10 * d));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#222222"));
+        bg.setCornerRadius(3 * d);
+        bg.setStroke((int) Math.max(1, d), Color.parseColor("#3B3B3B"));
+        et.setBackground(bg);
+        return et;
+    }
+
+    private TextView makeHoloDialogButton(float d, String label, String colorHex) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(Color.parseColor(colorHex));
+        tv.setTextSize(14f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        return tv;
+    }
+
+    public void onExitApp() {
+        main.post(this::finish);
+    }
+
+    // --- v2.1: BitTorrent, yt-dlp, and Web Video Controls ---
+
+    private boolean startTorrentEngineBlocking() {
+        synchronized (torrentLock) {
+            if (torrentStarted) return true;
+            if (!NativeTorrent.ensureLoaded(this)) {
+                nativeToast("BitTorrent library failed to load");
+                return false;
+            }
+            File dlDir = resolveTorrentDownloadDir();
+            File stateDir = new File(getFilesDir(), "torrent_state");
+            String err = NativeTorrent.nativeStart(dlDir.getAbsolutePath(), stateDir.getAbsolutePath(), 0, 0, 0);
+            if (err != null && !err.isEmpty()) {
+                nativeToast("Torrent error: " + err);
+                return false;
+            }
+            torrentStarted = true;
+            if (!torrentPolling) {
+                torrentPolling = true;
+                Thread poller = new Thread(() -> {
+                    while (torrentPolling && torrentStarted) {
+                        try {
+                            String json = NativeTorrent.nativeStats();
+                            if (json != null && json.startsWith("[")) {
+                                nativeTorrentStats(json);
+                            }
+                            Thread.sleep(1000);
+                        } catch (InterruptedException ie) {
+                            break;
+                        } catch (Throwable ignored) {}
+                    }
+                }, "torrent-poll");
+                poller.setDaemon(true);
+                poller.start();
+            }
+            return true;
+        }
+    }
+
+    public void onTorrentEnsureStarted() {
+        netPool.execute(() -> {
+            if (startTorrentEngineBlocking()) {
+                String json = NativeTorrent.nativeStats();
+                if (json != null && json.startsWith("[")) nativeTorrentStats(json);
+            }
+        });
+    }
+
+    public void onTorrentAddMagnet(String uri) {
+        netPool.execute(() -> {
+            if (!startTorrentEngineBlocking()) return;
+            String res = NativeTorrent.nativeAddMagnet(uri);
+            handleTorrentAddResult(res);
+        });
+    }
+
+    public void onTorrentAddUrl(String url) {
+        netPool.execute(() -> {
+            if (!startTorrentEngineBlocking()) return;
+            String res = NativeTorrent.nativeAddUrl(url);
+            handleTorrentAddResult(res);
+        });
+    }
+
+    private void handleTorrentAddResult(String res) {
+        if (res != null && res.contains("\"error\"")) {
+            try {
+                String err = new JSONObject(res).optString("error", "Failed");
+                nativeToast("Torrent: " + err);
+            } catch (Throwable t) {
+                nativeToast("Failed to add torrent");
+            }
+        } else {
+            nativeToast("Torrent added");
+        }
+        String stats = NativeTorrent.nativeStats();
+        if (stats != null && stats.startsWith("[")) nativeTorrentStats(stats);
+    }
+
+    public void onTorrentPause(int id) {
+        netPool.execute(() -> {
+            if (!torrentStarted) return;
+            NativeTorrent.nativePause(id);
+            String stats = NativeTorrent.nativeStats();
+            if (stats != null && stats.startsWith("[")) nativeTorrentStats(stats);
+        });
+    }
+
+    public void onTorrentResume(int id) {
+        netPool.execute(() -> {
+            if (!torrentStarted) return;
+            NativeTorrent.nativeResume(id);
+            String stats = NativeTorrent.nativeStats();
+            if (stats != null && stats.startsWith("[")) nativeTorrentStats(stats);
+        });
+    }
+
+    public void onTorrentRemove(int id, boolean deleteFiles) {
+        netPool.execute(() -> {
+            if (!torrentStarted) return;
+            NativeTorrent.nativeRemove(id, deleteFiles);
+            String stats = NativeTorrent.nativeStats();
+            if (stats != null && stats.startsWith("[")) nativeTorrentStats(stats);
+        });
+    }
+
+    public void onYtDlpFetchFormats(String pageUrl) {
+        netPool.execute(() -> {
+            YtDlpHelper.FormatResult r = ytdlp.fetchFormats(pageUrl);
+            nativeVideoFormats(pageUrl, r.title, r.formatsJson, r.error);
+        });
+    }
+
+    public void onYtDlpResolveStream(String pageUrl, String fallbackTitle) {
+        netPool.execute(() -> {
+            YtDlpHelper.StreamResult r = ytdlp.resolveStreamUrl(pageUrl);
+            String t = (r.title != null && !r.title.isEmpty()) ? r.title : fallbackTitle;
+            nativeYtDlpStreamResolved(pageUrl, t != null ? t : "", r.streamUrl, r.error);
+        });
+    }
+
+    public void onVideoTextureReady(int oesTexId) {
+        if (embeddedPlayer != null) {
+            embeddedPlayer.attachOesTexture(oesTexId);
+        }
+    }
+
+    public boolean onUpdateVideoTexImage(float[] outMatrix) {
+        return embeddedPlayer != null && embeddedPlayer.updateTexImage(outMatrix);
+    }
+
+    private void beginPlayerSessionOrientation() {
+        main.removeCallbacks(unlockOrientationTask);
+        if (!inPlayerSession) {
+            prePlayerOrientation = getResources().getConfiguration().orientation;
+            playerRotated = false;
+            inPlayerSession = true;
+        }
+    }
+
+    private void endPlayerSessionOrientation() {
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        if (lp.screenBrightness >= 0f) {
+            lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+            getWindow().setAttributes(lp);
+        }
+        boolean shouldRestore = playerRotated || getRequestedOrientation() != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+        int orig = prePlayerOrientation;
+        inPlayerSession = false;
+        playerRotated = false;
+        prePlayerOrientation = Configuration.ORIENTATION_UNDEFINED;
+        if (shouldRestore) {
+            main.removeCallbacks(unlockOrientationTask);
+            if (orig == Configuration.ORIENTATION_LANDSCAPE) {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            } else if (orig == Configuration.ORIENTATION_PORTRAIT) {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+            } else {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            }
+            main.postDelayed(unlockOrientationTask, 700);
+        }
+    }
+
+    public void onPlayerOpen(String sourceUrl, String pageUrl, String title, long startMs) {
+        main.post(() -> {
+            beginPlayerSessionOrientation();
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            WebView activeWv = webViews.get(activeTabId);
+            if (activeWv != null) activeWv.onPause();
+            String resolved = sourceUrl;
+            if (resolved != null && resolved.startsWith("dl://")) {
+                File f = resolveLocalFile(resolved);
+                resolved = "file://" + f.getAbsolutePath();
+            }
+            if (embeddedPlayer != null) embeddedPlayer.open(resolved, pageUrl, title, startMs);
+        });
+    }
+
+    public void onPlayerClose() {
+        main.post(() -> {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (embeddedPlayer != null) embeddedPlayer.close();
+            if (mediaSession != null) mediaSession.clear();
+            WebView activeWv = webViews.get(activeTabId);
+            if (activeWv != null) activeWv.onResume();
+            endPlayerSessionOrientation();
+        });
+    }
+
+    public void onPlayerTogglePlay() {
+        if (embeddedPlayer != null) embeddedPlayer.togglePlay();
+    }
+
+    public void onPlayerReplay() {
+        if (embeddedPlayer != null) embeddedPlayer.replay();
+    }
+
+    public void onPlayerSeekTo(long posMs) {
+        if (embeddedPlayer != null) embeddedPlayer.seekTo(posMs);
+    }
+
+    public void onPlayerSetSpeed(float speed) {
+        if (embeddedPlayer != null) embeddedPlayer.setSpeed(speed);
+    }
+
+    public void onPlayerSetBrightness(float val) {
+        main.post(() -> {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.screenBrightness = Math.max(0.02f, Math.min(1.0f, val));
+            getWindow().setAttributes(lp);
+        });
+    }
+
+    public void onPlayerSetVolume(float val) {
+        main.post(() -> {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                int idx = Math.round(Math.max(0f, Math.min(1f, val)) * max);
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0);
+            }
+        });
+    }
+
+    public void onPlayerToggleRotate() {
+        main.post(() -> {
+            main.removeCallbacks(unlockOrientationTask);
+            playerRotated = true;
+            int cur = getResources().getConfiguration().orientation;
+            setRequestedOrientation(cur == Configuration.ORIENTATION_LANDSCAPE
+                    ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        });
+    }
+
+    public void onYtDlpDownload(long id, String pageUrl, String formatSelector, String title) {
+        netPool.execute(() -> ytdlp.downloadVideo(pageUrl, formatSelector, title,
+                (done, total, path, status, err) -> nativeDownloadProgress(id, done, total, path, status, err)));
+    }
+
+    public void onVideoCmd(long tabId, String cmdJson) {
+        main.post(() -> {
+            WebView wv = webViews.get(tabId);
+            if (wv != null && cmdJson != null) {
+                wv.evaluateJavascript("window.__jhVideo && window.__jhVideo.handle(" + cmdJson + ");", null);
+            }
+        });
+    }
+
+    private void sendActiveVideoCmd(String cmdJson) {
+        long tid = activeVideoTabId >= 0 ? activeVideoTabId : activeTabId;
+        if (tid >= 0) onVideoCmd(tid, cmdJson);
+    }
+
+    // --- WebView Setup ---
+
+    private void configureWebView(WebView wv, long tabId, boolean incognito, boolean desktop) {
+        WebSettings ws = wv.getSettings();
+        ws.setJavaScriptEnabled(settingJs);
+        ws.setDomStorageEnabled(!incognito);
+        ws.setDatabaseEnabled(!incognito);
+        ws.setBuiltInZoomControls(true);
+        ws.setDisplayZoomControls(false);
+        ws.setSupportZoom(true);
+        ws.setLoadWithOverviewMode(true);
+        ws.setUseWideViewPort(true);
+        ws.setMediaPlaybackRequiresUserGesture(false);
+        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        ws.setSupportMultipleWindows(true);
+        if (incognito) {
+            ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            ws.setAlgorithmicDarkeningAllowed(settingForceDark);
+        }
+        applyDesktopSetting(ws, desktop);
+
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(!incognito);
+        cm.setAcceptThirdPartyCookies(wv, !incognito && settingThirdPartyCookies);
+
+        wv.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void onPick(String label) {
+                nativePickerSelection(label != null ? label : "");
+            }
+        }, "JellyHolo");
+
+        wv.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void postMessage(String json) {
+                if (json == null || json.isEmpty()) return;
+                if (tabId != activeTabId || (embeddedPlayer != null && embeddedPlayer.isActive())) return;
+                try {
+                    JSONObject o = new JSONObject(json);
+                    if (!"state".equals(o.optString("type"))) return;
+                    boolean playing = o.optBoolean("playing", false);
+                    double time = o.optDouble("time", 0.0);
+                    double dur = o.optDouble("duration", -1.0);
+                    float rate = (float) o.optDouble("rate", 1.0);
+                    String title = o.optString("title", "");
+                    String page = o.optString("page", "");
+                    String src = o.optString("src", "");
+                    boolean fs = o.optBoolean("fullscreen", false);
+                    activeVideoTabId = tabId;
+                    nativeVideoState(tabId, playing, (float) time, (float) dur, rate, title, page, src, fs);
+                    if (mediaSession != null) {
+                        String host = "";
+                        try {
+                            Uri u = Uri.parse(page);
+                            if (u.getHost() != null) host = u.getHost();
+                        } catch (Throwable ignored) {}
+                        mediaSession.update(title, host, playing, (long) (time * 1000.0),
+                                dur > 0 ? (long) (dur * 1000.0) : -1L, rate);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }, "jhVideo");
+
+        wv.setFindListener((active, count, done) -> nativeFindResults(active, count));
+
+        wv.setDownloadListener((url, ua, contentDisposition, mimetype, contentLength) -> {
+            String name = URLUtil.guessFileName(url, contentDisposition, mimetype);
+            nativeDownloadRequested(url, name != null ? name : "", mimetype != null ? mimetype : "");
+        });
+
+        wv.setOnLongClickListener(v -> {
+            WebView.HitTestResult res = wv.getHitTestResult();
+            if (res == null || res.getExtra() == null) return false;
+            int t = res.getType();
+            if (t == WebView.HitTestResult.SRC_ANCHOR_TYPE
+                    || t == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+                    || t == WebView.HitTestResult.IMAGE_TYPE) {
+                boolean isImg = (t == WebView.HitTestResult.IMAGE_TYPE);
+                nativeLongPressLink(res.getExtra(), isImg);
+                return true;
+            }
+            return false;
+        });
+
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+                if (req == null || req.getUrl() == null || req.isForMainFrame()) return null;
+                String reqUrl = req.getUrl().toString();
+                String pgUrl = pageUrls.getOrDefault(tabId, "");
+                Map<String, String> hdrs = req.getRequestHeaders();
+                String accept = hdrs != null ? hdrs.getOrDefault("Accept", "") : "";
+                if (nativeShouldBlock(tabId, reqUrl, pgUrl, accept)) {
+                    return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", null,
+                            new ByteArrayInputStream(new byte[0]));
+                }
+                maybeSniffMediaUrl(tabId, reqUrl);
+                return null;
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                if (req == null || req.getUrl() == null) return false;
+                Uri u = req.getUrl();
+                String s = u.toString();
+                String scheme = u.getScheme() != null ? u.getScheme().toLowerCase(Locale.ROOT) : "";
+                if (scheme.equals("magnet")) {
+                    nativeNewIntentUrl(s);
+                    return true;
+                }
+                if (scheme.equals("http") || scheme.equals("https")) {
+                    String from = pageUrls.getOrDefault(tabId, "");
+                    if (nativeShouldBlockPage(tabId, s, from)) {
+                        nativeToast("Blocked ad redirect");
+                        return true;
+                    }
+                    return false;
+                }
+                // External schemes (mailto:, tel:, intent://, etc.)
+                try {
+                    Intent ext = scheme.equals("intent")
+                            ? Intent.parseUri(s, Intent.URI_INTENT_SCHEME)
+                            : new Intent(Intent.ACTION_VIEW, u);
+                    ext.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(ext);
+                    return true;
+                } catch (Throwable ignored) {
+                    return true;
+                }
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                String u = url != null ? url : "";
+                pageUrls.put(tabId, u);
+                sniffedStreams.remove(tabId);
+                nativePageStarted(tabId, u);
+                maybeSniffMediaUrl(tabId, u);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                String u = url != null ? url : "";
+                pageUrls.put(tabId, u);
+                String title = view.getTitle() != null ? view.getTitle() : "";
+                String host = "";
+                try {
+                    Uri parsed = Uri.parse(u);
+                    if (parsed.getHost() != null) host = parsed.getHost();
+                } catch (Throwable ignored) {}
+                boolean isHttps = u.startsWith("https://");
+                String toCn = "", toO = "", byCn = "", byO = "", fromD = "", untilD = "";
+                SslCertificate cert = view.getCertificate();
+                if (cert != null) {
+                    SslCertificate.DName to = cert.getIssuedTo();
+                    SslCertificate.DName by = cert.getIssuedBy();
+                    if (to != null) {
+                        toCn = nonNull(to.getCName());
+                        toO = nonNull(to.getOName());
+                    }
+                    if (by != null) {
+                        byCn = nonNull(by.getCName());
+                        byO = nonNull(by.getOName());
+                    }
+                    SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                    Date d1 = cert.getValidNotBeforeDate();
+                    Date d2 = cert.getValidNotAfterDate();
+                    if (d1 != null) fromD = fmt.format(d1);
+                    if (d2 != null) untilD = fmt.format(d2);
+                }
+                nativePageFinished(tabId, u, title, view.canGoBack(), view.canGoForward(),
+                        host, isHttps, toCn, toO, byCn, byO, fromD, untilD);
+                String hideCss = nativeHideCss(u);
+                if (hideCss != null && !hideCss.isEmpty()) {
+                    injectCss(view, hideCss);
+                }
+                String msJs = loadAssetJs("MediaSessionAPI.js");
+                if (!msJs.isEmpty()) view.evaluateJavascript(msJs, null);
+                String vJs = loadAssetJs("video.js");
+                if (!vJs.isEmpty()) view.evaluateJavascript(vJs, null);
+            }
+        });
+
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                nativePageProgress(tabId, newProgress);
+            }
+
+            @Override
+            public void onReceivedTitle(WebView view, String title) {
+                if (title != null) nativePageTitle(tabId, title);
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
+                WebView.HitTestResult res = view.getHitTestResult();
+                String extra = res != null ? res.getExtra() : null;
+                if (extra != null && (extra.startsWith("http://") || extra.startsWith("https://"))) {
+                    String from = pageUrls.getOrDefault(tabId, "");
+                    if (!nativeShouldBlockPage(tabId, extra, from)) {
+                        nativeNewIntentUrl(extra);
+                    }
+                }
+                return false;
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams params) {
+                if (fileUploadCallback != null) fileUploadCallback.onReceiveValue(null);
+                fileUploadCallback = filePathCallback;
+                try {
+                    startActivityForResult(params.createIntent(), REQ_FILE_CHOOSER);
+                    return true;
+                } catch (Throwable t) {
+                    fileUploadCallback = null;
+                    return false;
+                }
+            }
+
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                // If we sniffed a live .m3u8/.mp4 stream for this tab, hand off to embedded Holo Video player!
+                if (sniffedStreams.containsKey(tabId)) {
+                    try { callback.onCustomViewHidden(); } catch (Throwable ignored) {}
+                    nativeTryTakeoverFullscreen(tabId);
+                    return;
+                }
+                if (customFullscreenView != null) {
+                    callback.onCustomViewHidden();
+                    return;
+                }
+                customFullscreenView = view;
+                customFullscreenCallback = callback;
+                beginPlayerSessionOrientation();
+                fullscreenContainer.removeAllViews();
+                fullscreenContainer.addView(view, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                fullscreenContainer.setVisibility(View.VISIBLE);
+                webContainer.setVisibility(View.GONE);
+            }
+
+            @Override
+            public void onHideCustomView() {
+                if (customFullscreenView == null) return;
+                fullscreenContainer.removeAllViews();
+                fullscreenContainer.setVisibility(View.GONE);
+                customFullscreenView = null;
+                if (customFullscreenCallback != null) {
+                    customFullscreenCallback.onCustomViewHidden();
+                    customFullscreenCallback = null;
+                }
+                webContainer.setVisibility(View.VISIBLE);
+                endPlayerSessionOrientation();
+            }
+        });
+    }
+
+    private void maybeSniffMediaUrl(long tabId, String reqUrl) {
+        if (reqUrl == null || !(reqUrl.startsWith("http://") || reqUrl.startsWith("https://"))) return;
+        String path = reqUrl;
+        int q = path.indexOf('?');
+        if (q >= 0) path = path.substring(0, q);
+        int h = path.indexOf('#');
+        if (h >= 0) path = path.substring(0, h);
+        String low = path.toLowerCase(Locale.ROOT);
+        boolean isHls = low.endsWith(".m3u8");
+        boolean isDirect = low.endsWith(".mp4") || low.endsWith(".webm");
+        if (!isHls && !isDirect) return;
+        // Skip tiny preview/thumbnail/sprite clips
+        if (low.contains("preview") || low.contains("thumb") || low.contains("sprite") || low.contains("teaser")) return;
+        String existing = sniffedStreams.get(tabId);
+        // Keep the first master .m3u8 playlist seen on this page (don't downgrade to a variant or mp4)
+        if (existing != null && existing.toLowerCase(Locale.ROOT).contains(".m3u8")) {
+            return;
+        }
+        if (isHls || existing == null) {
+            sniffedStreams.put(tabId, reqUrl);
+            nativeSniffedStream(tabId, reqUrl);
+        }
+    }
+
+    private void applyDesktopSetting(WebSettings ws, boolean desktop) {
+        if (desktop) {
+            ws.setUserAgentString(DESKTOP_UA);
+            ws.setUseWideViewPort(true);
+            ws.setLoadWithOverviewMode(true);
+        } else {
+            ws.setUserAgentString(null);
+        }
+    }
+
+    private String loadPickerJs() {
+        if (cachedPickerJs != null) return cachedPickerJs;
+        cachedPickerJs = readAssetText("picker.js");
+        return cachedPickerJs;
+    }
+
+    private String loadAssetJs(String name) {
+        if ("video.js".equals(name)) {
+            if (cachedVideoJs == null) cachedVideoJs = readAssetText(name);
+            return cachedVideoJs;
+        }
+        if ("MediaSessionAPI.js".equals(name)) {
+            if (cachedMediaSessionJs == null) cachedMediaSessionJs = readAssetText(name);
+            return cachedMediaSessionJs;
+        }
+        return readAssetText(name);
+    }
+
+    private String readAssetText(String name) {
+        try (InputStream in = getAssets().open(name);
+             BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line).append('\n');
+            return sb.toString();
+        } catch (Throwable t) {
+            Log.e(TAG, name + " missing", t);
+            return "";
+        }
+    }
+
+    private static String unquoteJsString(String val) {
+        if (val == null || val.equals("null")) return "";
+        try {
+            return new JSONObject("{\"v\":" + val + "}").optString("v", "");
+        } catch (Throwable t) {
+            return val.replaceAll("^\"|\"$", "");
+        }
+    }
+
+    private static String httpGetString(String urlStr, int timeoutMs) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setConnectTimeout(timeoutMs);
+        conn.setReadTimeout(timeoutMs);
+        conn.setInstanceFollowRedirects(true);
+        conn.setRequestProperty("User-Agent", "HoloBrowser/2.0");
+        try {
+            int code = conn.getResponseCode();
+            if (code >= 400) throw new Exception("HTTP " + code);
+            try (InputStream in = conn.getInputStream();
+                 BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                StringBuilder sb = new StringBuilder();
+                char[] buf = new char[8192];
+                int n;
+                while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
+                return sb.toString();
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static File uniqueFile(File dir, String name) {
+        String safe = (name == null || name.trim().isEmpty()) ? "download.bin" : name.replaceAll("[/\\\\:*?\"<>|]", "_");
+        File f = new File(dir, safe);
+        if (!f.exists()) return f;
+        int dot = safe.lastIndexOf('.');
+        String stem = dot > 0 ? safe.substring(0, dot) : safe;
+        String ext = dot > 0 ? safe.substring(dot) : "";
+        for (int i = 1; i < 999; i++) {
+            File cand = new File(dir, stem + " (" + i + ")" + ext);
+            if (!cand.exists()) return cand;
+        }
+        return new File(dir, stem + "_" + System.currentTimeMillis() + ext);
+    }
+
+    private static String nonNull(String s) { return s != null ? s : ""; }
+
+    private void showKeyboard(View v) {
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    private void hideKeyboard(View v) {
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+    }
+
+    // --- Native Rust JNI Methods ---
+
+    private static native void nativeInit(MainActivity activity, String dataDir, float density, String initialUrl);
+    private static native void nativeSurfaceReady(Surface surface);
+    private static native void nativeSurfaceDestroyed();
+    private static native void nativeInsets(int top, int bottom);
+    private static native void nativeTouch(int kind, float x, float y);
+    private static native void nativeBack();
+    private static native void nativeNewIntentUrl(String url);
+    private static native void nativeAppBackground();
+    private static native void nativeUrlTextChanged(String text);
+    private static native void nativeUrlSubmitted(String text);
+    private static native void nativeFindTextChanged(String text);
+    private static native void nativeFindResults(int active, int total);
+    private static native void nativePageStarted(long tabId, String url);
+    private static native void nativePageProgress(long tabId, int progress);
+    private static native void nativePageTitle(long tabId, String title);
+    private static native void nativePageFinished(
+            long tabId, String url, String title, boolean canBack, boolean canForward,
+            String host, boolean isHttps, String toCn, String toO, String byCn, String byO,
+            String validFrom, String validUntil);
+    private static native void nativeTabThumb(long tabId, byte[] rgba);
+    private static native void nativeLongPressLink(String url, boolean isImage);
+    private static native void nativeDownloadRequested(String url, String filename, String mime);
+    private static native void nativeDownloadProgress(long id, long done, long total, String path, int statusCode, String error);
+    private static native void nativePickerSelection(String label);
+    private static native void nativePickerCommitted(String selector);
+    private static native boolean nativeShouldBlock(long tabId, String url, String pageUrl, String accept);
+    private static native boolean nativeShouldBlockPage(long tabId, String url, String fromUrl);
+    private static native String nativeHideCss(String url);
+    private static native void nativeCompileBlockLists(String[] ids, String[] bodies, String[] errors);
+    private static native void nativeSuggestionsLoaded(String query, String body);
+    private static native void nativeToast(String msg);
+    private static native void nativeDialogResult(int kind, String a, String b);
+    private static native void nativeTorrentStats(String json);
+    private static native void nativeVideoFormats(String pageUrl, String title, String formatsJson, String error);
+    private static native void nativeVideoState(
+            long tabId, boolean playing, float timeSec, float durSec, float rate,
+            String title, String pageUrl, String srcUrl, boolean fullscreen);
+    private static native void nativeVideoFrameAvailable();
+    private static native void nativePlayerStatus(
+            boolean playing, long posMs, long durMs, int vw, int vh, String error);
+    private static native void nativePlayerCompleted();
+    private static native void nativeYtDlpStreamResolved(
+            String pageUrl, String title, String streamUrl, String error);
+    private static native void nativeSniffedStream(long tabId, String url);
+    private static native void nativeTryTakeoverFullscreen(long tabId);
+}

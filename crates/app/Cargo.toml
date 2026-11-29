@@ -1,0 +1,22 @@
+[package]
+name = "browser-app"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "holobrowser"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+browser-core = { path = "../core" }
+browser-draw = { path = "../draw" }
+browser-platform = { path = "../platform" }
+jellyblock = { path = "../../blocker" }
+ab_glyph = "0.2.32"
+ndk-sys = "0.6"
+glow = "0.18"
+jni = "0.22"
+log = "0.4"
+android_logger = "0.15"
+libc = "0.2"
+serde_json = "1"
