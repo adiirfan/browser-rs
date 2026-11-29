@@ -1256,7 +1256,7 @@ public class MainActivity extends Activity {
         applyDesktopSetting(ws, desktop);
 
         CookieManager cm = CookieManager.getInstance();
-        cm.setAcceptCookie(!incognito);
+        cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(wv, !incognito && settingThirdPartyCookies);
 
         wv.addJavascriptInterface(new Object() {
@@ -1308,8 +1308,24 @@ public class MainActivity extends Activity {
             WebView.HitTestResult res = wv.getHitTestResult();
             if (res == null || res.getExtra() == null) return false;
             int t = res.getType();
+            if (t == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
+                String imgFallback = res.getExtra();
+                android.os.Message msg = android.os.Message.obtain(new Handler(Looper.getMainLooper()) {
+                    @Override
+                    public void handleMessage(android.os.Message m) {
+                        Bundle b = m.getData();
+                        String href = b != null ? b.getString("url") : null;
+                        if (href != null && !href.isEmpty()) {
+                            nativeLongPressLink(href, false);
+                        } else {
+                            nativeLongPressLink(imgFallback, true);
+                        }
+                    }
+                });
+                wv.requestFocusNodeHref(msg);
+                return true;
+            }
             if (t == WebView.HitTestResult.SRC_ANCHOR_TYPE
-                    || t == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
                     || t == WebView.HitTestResult.IMAGE_TYPE) {
                 boolean isImg = (t == WebView.HitTestResult.IMAGE_TYPE);
                 nativeLongPressLink(res.getExtra(), isImg);
@@ -1430,15 +1446,65 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
-                WebView.HitTestResult res = view.getHitTestResult();
-                String extra = res != null ? res.getExtra() : null;
-                if (extra != null && (extra.startsWith("http://") || extra.startsWith("https://"))) {
-                    String from = pageUrls.getOrDefault(tabId, "");
-                    if (!nativeShouldBlockPage(tabId, extra, from)) {
-                        nativeNewIntentUrl(extra);
-                    }
+                if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
+                    return false;
                 }
-                return false;
+                String from = pageUrls.getOrDefault(tabId, "");
+                WebView tempWv = new WebView(MainActivity.this);
+                tempWv.getSettings().setJavaScriptEnabled(settingJs);
+                final boolean[] handled = { false };
+                Runnable cleanup = () -> {
+                    if (!handled[0]) {
+                        handled[0] = true;
+                        try {
+                            tempWv.stopLoading();
+                            tempWv.destroy();
+                        } catch (Throwable ignored) {}
+                    }
+                };
+                tempWv.setWebViewClient(new WebViewClient() {
+                    private boolean interceptPopupUrl(String targetUrl) {
+                        if (targetUrl == null || targetUrl.isEmpty() || targetUrl.equals("about:blank")) {
+                            return false;
+                        }
+                        if (!handled[0]) {
+                            handled[0] = true;
+                            main.removeCallbacks(cleanup);
+                            if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
+                                if (!nativeShouldBlockPage(tabId, targetUrl, from)) {
+                                    nativeOpenChildTab(tabId, targetUrl);
+                                }
+                            } else if (targetUrl.startsWith("magnet:")) {
+                                nativeNewIntentUrl(targetUrl);
+                            }
+                            main.post(() -> {
+                                try {
+                                    tempWv.stopLoading();
+                                    tempWv.destroy();
+                                } catch (Throwable ignored) {}
+                            });
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        if (req != null && req.getUrl() != null) {
+                            return interceptPopupUrl(req.getUrl().toString());
+                        }
+                        return false;
+                    }
+
+                    @Override
+                    public void onPageStarted(WebView v, String url, Bitmap favicon) {
+                        interceptPopupUrl(url);
+                    }
+                });
+                main.postDelayed(cleanup, 8000);
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(tempWv);
+                resultMsg.sendToTarget();
+                return true;
             }
 
             @Override
@@ -1623,6 +1689,7 @@ public class MainActivity extends Activity {
     private static native void nativeTouch(int kind, float x, float y);
     private static native void nativeBack();
     private static native void nativeNewIntentUrl(String url);
+    private static native void nativeOpenChildTab(long parentTabId, String url);
     private static native void nativeAppBackground();
     private static native void nativeUrlTextChanged(String text);
     private static native void nativeUrlSubmitted(String text);
