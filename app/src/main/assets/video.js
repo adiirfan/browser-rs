@@ -27,7 +27,8 @@
         const r = v.getBoundingClientRect();
         const area = r.width * r.height;
         const hasSrc = !!(v.currentSrc || v.src || (v.querySelector && v.querySelector('source[src]')));
-        let score = area + (hasSrc ? 10000 : 0) + (!v.paused && !v.ended ? 1000000 : 0) + ((v.videoWidth || 0) > 0 ? 50000 : 0);
+        const audible = !v.muted && (v.volume === undefined || v.volume > 0);
+        let score = area + (hasSrc ? 10000 : 0) + (audible ? 200000 : 0) + (!v.paused && !v.ended ? 1000000 : 0) + ((v.videoWidth || 0) > 0 ? 50000 : 0);
         if (score > bestScore) {
           bestScore = score;
           best = v;
@@ -56,7 +57,7 @@
 
   function hasRealMedia(v) {
     if (!v) return false;
-    const src = v.currentSrc || v.src || (v.querySelector && v.querySelector('source[src]') ? '1' : '');
+    const src = v.currentSrc || v.src || (v.srcObject ? '1' : '') || (v.querySelector && v.querySelector('source[src]') ? '1' : '');
     if (!src) return false;
     return (isFinite(v.duration) && v.duration > 3) || (v.videoWidth || 0) >= 200 || !!v.controls;
   }
@@ -67,6 +68,9 @@
     return {
       type: 'state',
       playing: !v.paused && !v.ended,
+      ended: !!v.ended,
+      muted: !!(v.muted || v.volume === 0),
+      loop: !!v.loop,
       time: v.currentTime || 0,
       duration: isFinite(v.duration) ? v.duration : -1,
       rate: v.playbackRate || 1,
@@ -174,6 +178,13 @@
   for (const ev of ['pause', 'ended', 'ratechange', 'seeked', 'durationchange']) {
     document.addEventListener(ev, e => { if (e.target === active) post(true); }, true);
   }
+  document.addEventListener('volumechange', e => {
+    if (!isVideo(e)) return;
+    if (e.target === active || (!e.target.muted && e.target.volume > 0 && !e.target.paused)) {
+      active = e.target;
+      post(true);
+    }
+  }, true);
   document.addEventListener('timeupdate', e => {
     if (e.target === active && !active.paused) post(false);
   }, true);
