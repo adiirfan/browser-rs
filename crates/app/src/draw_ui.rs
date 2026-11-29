@@ -981,6 +981,38 @@ fn draw_video_player_hud(
         r.text(gl, batch, fb, px + 14.0 * d, py + 22.0 * d, em, pw, Rgba::hex(HOLO_BLUE), Weight::Bold);
     }
 
+    // Visual vertical Dark Holo meter when sliding Brightness (left) or Volume (right)
+    if matches!(p.gesture, browser_core::player::PlayerGesture::Brightness | browser_core::player::PlayerGesture::Volume) {
+        let is_brt = matches!(p.gesture, browser_core::player::PlayerGesture::Brightness);
+        let val = if is_brt { p.brightness } else { p.volume }.clamp(0.0, 1.0);
+        let box_w = 46.0 * d;
+        let box_h = (h * 0.42).clamp(150.0 * d, 230.0 * d);
+        let bx = if is_brt { 26.0 * d } else { w - 26.0 * d - box_w };
+        let by = (h - box_h) * 0.5;
+        batch.rect(Rect::new(bx, by, box_w, box_h), Rgba::hex(0x0E0E0E).with_alpha(0.88), 4.0 * d);
+        batch.outline(Rect::new(bx, by, box_w, box_h), Rgba::hex(HOLO_BLUE), 4.0 * d, 1.3 * d);
+
+        let top_lbl = if is_brt { "BRT" } else { "VOL" };
+        let em_l = 10.5 * d;
+        let lw = r.measure(top_lbl, em_l, box_w, Weight::Bold);
+        r.text(gl, batch, top_lbl, bx + (box_w - lw) * 0.5, by + 18.0 * d, em_l, box_w, Rgba::hex(HOLO_BLUE), Weight::Bold);
+
+        let track_w = 6.0 * d;
+        let track_x = bx + (box_w - track_w) * 0.5;
+        let track_top = by + 28.0 * d;
+        let track_bot = by + box_h - 26.0 * d;
+        let track_h = (track_bot - track_top).max(20.0 * d);
+        batch.rect(Rect::new(track_x, track_top, track_w, track_h), Rgba::hex(0x303030), 3.0 * d);
+        let fill_h = track_h * val;
+        if fill_h > 0.5 {
+            batch.rect(Rect::new(track_x, track_bot - fill_h, track_w, fill_h), Rgba::hex(HOLO_BLUE), 3.0 * d);
+        }
+
+        let pct = format!("{}%", (val * 100.0).round() as i32);
+        let pw2 = r.measure(&pct, em_l, box_w, Weight::Bold);
+        r.text(gl, batch, &pct, bx + (box_w - pw2) * 0.5, by + box_h - 9.0 * d, em_l, box_w, Rgba::hex(TEXT), Weight::Bold);
+    }
+
     // Slide-over Dark Holo Queue / Playlist drawer
     if p.queue_drawer_open {
         let dw = (300.0 * d).min(w * 0.84);

@@ -245,7 +245,7 @@ public class MainActivity extends Activity {
                 if (act == MotionEvent.ACTION_DOWN) {
                     float y = ev.getY();
                     int h = root.getHeight();
-                    if (geckoFullscreen || (wvVisible && wvInteractive && y >= wvTopPx && y <= h - wvBottomPx)) {
+                    if (!geckoFullscreen && wvVisible && wvInteractive && y >= wvTopPx && y <= h - wvBottomPx) {
                         passTouchToWebView = true;
                         return false;
                     }
@@ -586,12 +586,78 @@ public class MainActivity extends Activity {
     }
 
     private void handleBackPressed() {
-        TabSession active = tabSessions.get(activeTabId);
-        if (active != null && active.fullscreen) {
-            active.session.exitFullScreen();
-            return;
-        }
         nativeBack();
+    }
+
+    private void setImmersiveFullscreen(boolean on) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController ctrl = getWindow().getInsetsController();
+            if (ctrl != null) {
+                if (on) {
+                    ctrl.hide(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                    ctrl.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                } else {
+                    ctrl.show(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                }
+            }
+        } else {
+            View decor = getWindow().getDecorView();
+            if (on) {
+                decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            } else {
+                decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+            }
+        }
+    }
+
+    private float currentDeviceBrightness() {
+        float cur = getWindow().getAttributes().screenBrightness;
+        if (cur >= 0f) return Math.max(0.02f, Math.min(1f, cur));
+        try {
+            int sys = android.provider.Settings.System.getInt(
+                    getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS);
+            return Math.max(0.02f, Math.min(1f, sys / 255f));
+        } catch (Throwable ignored) {
+            return 0.5f;
+        }
+    }
+
+    private float currentDeviceVolume() {
+        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return 0.5f;
+        int max = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        return Math.max(0f, Math.min(1f, am.getStreamVolume(AudioManager.STREAM_MUSIC) / (float) max));
+    }
+
+    public void onExitWebFullscreen(long tabId) {
+        main.post(() -> {
+            TabSession ts = tabSessions.get(tabId);
+            if (ts != null) {
+                if (ts.contentPort != null) {
+                    try {
+                        postToContent(ts.contentPort, "videoCmd", "payload", new JSONObject("{\"cmd\":\"exit\"}"));
+                    } catch (Throwable ignored) {}
+                }
+                if (ts.fullscreen) {
+                    ts.session.exitFullScreen();
+                }
+                cleanupGeckoFullscreen(ts, false);
+            }
+        });
+    }
+
+    private void cleanupGeckoFullscreen(TabSession ts, boolean notifyNative) {
+        boolean was = geckoFullscreen || (ts != null && ts.fullscreen);
+        if (ts != null) ts.fullscreen = false;
+        geckoFullscreen = false;
+        if (!was) return;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setImmersiveFullscreen(false);
+        applyWebContainerLayout();
+        endPlayerSessionOrientation();
+        if (notifyNative) nativeWebFullscreenExited();
     }
 
     @Override
@@ -1768,19 +1834,28 @@ public class MainActivity extends Activity {
 
             @Override
             public void onFullScreen(GeckoSession s, boolean fullScreen) {
-                if (fullScreen && sniffedStreams.containsKey(tabId)) {
-                    s.exitFullScreen();
-                    nativeTryTakeoverFullscreen(tabId);
-                    return;
-                }
-                ts.fullscreen = fullScreen;
-                geckoFullscreen = fullScreen;
                 if (fullScreen) {
+                    ts.fullscreen = true;
+                    geckoFullscreen = true;
+                    activeVideoTabId = tabId;
                     beginPlayerSessionOrientation();
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    setImmersiveFullscreen(true);
+                    applyWebContainerLayout();
+                    nativeWebFullscreenEntered(tabId, ts.title, currentDeviceBrightness(), currentDeviceVolume());
+                    Runnable coverAndState = () -> {
+                        if (ts.fullscreen && ts.contentPort != null) {
+                            try {
+                                postToContent(ts.contentPort, "videoCmd", "payload", new JSONObject("{\"cmd\":\"coverFs\"}"));
+                                postToContent(ts.contentPort, "videoCmd", "payload", new JSONObject("{\"cmd\":\"state\"}"));
+                            } catch (Throwable ignored) {}
+                        }
+                    };
+                    coverAndState.run();
+                    main.postDelayed(coverAndState, 260);
                 } else {
-                    endPlayerSessionOrientation();
+                    cleanupGeckoFullscreen(ts, true);
                 }
-                applyWebContainerLayout();
             }
 
             @Override
@@ -2028,4 +2103,6 @@ public class MainActivity extends Activity {
             String pageUrl, String title, String streamUrl, String error);
     private static native void nativeSniffedStream(long tabId, String url);
     private static native void nativeTryTakeoverFullscreen(long tabId);
+    private static native void nativeWebFullscreenEntered(long tabId, String title, float brightness, float volume);
+    private static native void nativeWebFullscreenExited();
 }

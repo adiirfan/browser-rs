@@ -109,6 +109,8 @@ enum Msg {
     YtDlpStreamResolved { page_url: String, title: String, stream_url: String, error: String },
     SniffedStream { tab_id: u64, url: String },
     TryTakeoverFullscreen(u64),
+    WebFullscreenEntered { tab_id: u64, title: String, brightness: f32, volume: f32 },
+    WebFullscreenExited,
 }
 
 struct Engine {
@@ -483,6 +485,16 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         dirty = true;
                     }
                 }
+                Msg::WebFullscreenEntered { tab_id, title, brightness, volume } => {
+                    state.on_web_fullscreen_entered(tab_id, title, brightness, volume);
+                    has_video_frame = false;
+                    video_frame_pending = false;
+                    dirty = true;
+                }
+                Msg::WebFullscreenExited => {
+                    state.on_web_fullscreen_exited();
+                    dirty = true;
+                }
             }
         }
 
@@ -549,7 +561,8 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         state.width = sw as f32;
                         state.height = sh as f32;
                         let is_player = state.screen == Screen::VideoPlayer;
-                        let draw_video = is_player && has_video_frame;
+                        let is_web_fs = is_player && state.player.web_tab_id.is_some();
+                        let draw_video = is_player && !is_web_fs && has_video_frame;
                         if draw_video {
                             if video_frame_pending {
                                 video_frame_pending = false;
@@ -561,7 +574,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                                 let vrect = state.player.video_rect(sw as f32, sh as f32);
                                 vp.draw(g.gl(), vrect, (sw, sh), &video_st_mat);
                             }
-                        } else if is_player {
+                        } else if is_player && !is_web_fs {
                             unsafe {
                                 use glow::HasContext;
                                 g.gl().viewport(0, 0, sw, sh);
@@ -572,7 +585,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         r.begin_frame();
                         batch.clear();
                         draw_ui::draw_frame(g.gl(), r, &mut batch, &mut state);
-                        r.draw_layer(g.gl(), &batch, (sw, sh), !draw_video && !is_player);
+                        r.draw_layer(g.gl(), &batch, (sw, sh), !draw_video && (!is_player || is_web_fs));
                         let _ = g.swap();
                         dirty = r.wants_redraw();
                     } else {
@@ -968,6 +981,9 @@ fn dispatch_cmd(vm: &JavaVM, act: &Global<JObject<'static>>, cmd: AppCmd) {
             }
             AppCmd::PlayerToggleRotate => {
                 env.call_method(obj, jni_str!("onPlayerToggleRotate"), jni_sig!("()V"), &[])?;
+            }
+            AppCmd::ExitWebFullscreen(tab_id) => {
+                env.call_method(obj, jni_str!("onExitWebFullscreen"), jni_sig!("(J)V"), &[JValue::Long(tab_id as i64)])?;
             }
             AppCmd::ExitApp => {
                 env.call_method(obj, jni_str!("onExitApp"), jni_sig!("()V"), &[])?;
@@ -1647,4 +1663,32 @@ pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeTryTakeover
     tab_id: jlong,
 ) {
     send(Msg::TryTakeoverFullscreen(tab_id as u64));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeWebFullscreenEntered(
+    mut env: EnvUnowned<'_>,
+    _cls: JClass<'_>,
+    tab_id: jlong,
+    title: JString<'_>,
+    brightness: jfloat,
+    volume: jfloat,
+) {
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        send(Msg::WebFullscreenEntered {
+            tab_id: tab_id as u64,
+            title: jstr(env, &title),
+            brightness,
+            volume,
+        });
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeWebFullscreenExited(
+    _env: EnvUnowned<'_>,
+    _cls: JClass<'_>,
+) {
+    send(Msg::WebFullscreenExited);
 }

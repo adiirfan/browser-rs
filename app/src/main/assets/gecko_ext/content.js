@@ -1,6 +1,6 @@
 // Content script for Holo Browser (GeckoView):
 // - Injects custom element-hiding CSS rules from Rust jellyblock
-// - Monitors HTML5 <video> elements (non-invasively) for Holo Video Player handoff
+// - Samsung-Internet-style HTML5 <video> fullscreen bridge (drives live <video> from Rust GL HUD)
 // - Handles interactive Element Picker commands over the native GeckoView port
 (() => {
   if (window.__jhGeckoInit) return;
@@ -31,11 +31,47 @@
   // Request saved element-hiding CSS for this page
   send({ type: 'pageReady', page: location.href });
 
-  // --- Non-invasive HTML5 <video> monitor ---
-  const EVERY_MS = 600;
+  // --- Samsung-Internet-style HTML5 <video> monitor & fullscreen cover ---
+  const EVERY_MS = 400;
+  const COVER = 'data-jh-player';
   let activeVid = null;
   let lastPost = 0;
   let pendingTimer = null;
+  let coverStyle = null;
+  let fillMode = false;
+
+  const fsElement = () =>
+    document.fullscreenElement || document.mozFullScreenElement || document.webkitFullscreenElement || null;
+
+  function findBestVideo(root) {
+    try {
+      const scope = root || document;
+      if (scope.tagName === 'VIDEO') return scope;
+      const vids = scope.querySelectorAll ? scope.querySelectorAll('video') : [];
+      let best = null;
+      let bestScore = -1;
+      for (let i = 0; i < vids.length; i++) {
+        const v = vids[i];
+        const r = v.getBoundingClientRect();
+        const area = r.width * r.height;
+        const hasSrc = !!(v.currentSrc || v.src || v.srcObject || (v.querySelector && v.querySelector('source[src]')));
+        const score = area + (hasSrc ? 10000 : 0) + (!v.paused && !v.ended ? 1000000 : 0) + ((v.videoWidth || 0) > 0 ? 50000 : 0);
+        if (score > bestScore) { bestScore = score; best = v; }
+      }
+      if (best) return best;
+      const frames = document.querySelectorAll('iframe');
+      for (let i = 0; i < frames.length; i++) {
+        try {
+          const doc = frames[i].contentDocument;
+          if (doc) {
+            const inner = doc.querySelector('video');
+            if (inner) return inner;
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return null;
+  }
 
   function directSrc(src) {
     if (!src || src.startsWith('data:') || src.startsWith('blob:')) return '';
@@ -44,12 +80,53 @@
 
   function hasRealMedia(v) {
     if (!v) return false;
-    const src = v.currentSrc || v.src || (v.querySelector && v.querySelector('source[src]') ? '1' : '');
+    const src = v.currentSrc || v.src || v.srcObject || (v.querySelector && v.querySelector('source[src]') ? '1' : '');
     if (!src) return false;
-    return (isFinite(v.duration) && v.duration > 3) || (v.videoWidth || 0) >= 240 || !!v.controls;
+    return (isFinite(v.duration) && v.duration > 3) || (v.videoWidth || 0) >= 200 || !!v.controls;
+  }
+
+  function ensureCoverStyle() {
+    if (coverStyle && coverStyle.isConnected) return;
+    coverStyle = document.createElement('style');
+    coverStyle.id = '__jh_vp_style';
+    coverStyle.textContent =
+      '[' + COVER + '=stretch]{position:fixed!important;left:0!important;top:0!important;' +
+      'right:auto!important;bottom:auto!important;width:100vw!important;height:100vh!important;' +
+      'max-width:none!important;max-height:none!important;min-width:0!important;min-height:0!important;' +
+      'margin:0!important;padding:0!important;transform:none!important;z-index:2147483647!important;' +
+      'background:#000!important;object-fit:contain!important;visibility:visible!important;opacity:1!important}' +
+      '[' + COVER + '=stretch-fill]{position:fixed!important;left:0!important;top:0!important;' +
+      'right:auto!important;bottom:auto!important;width:100vw!important;height:100vh!important;' +
+      'max-width:none!important;max-height:none!important;min-width:0!important;min-height:0!important;' +
+      'margin:0!important;padding:0!important;transform:none!important;z-index:2147483647!important;' +
+      'background:#000!important;object-fit:cover!important;visibility:visible!important;opacity:1!important}' +
+      '[' + COVER + '=bare-fill]{object-fit:cover!important}';
+    (document.head || document.documentElement).appendChild(coverStyle);
+  }
+
+  function cover(v, stretch) {
+    if (!v) return;
+    ensureCoverStyle();
+    if (v.__jhControls === undefined) v.__jhControls = v.controls;
+    v.controls = false;
+    if (stretch) {
+      v.setAttribute(COVER, fillMode ? 'stretch-fill' : 'stretch');
+    } else {
+      v.setAttribute(COVER, fillMode ? 'bare-fill' : '');
+    }
+  }
+
+  function restore(v) {
+    if (!v) return;
+    v.removeAttribute(COVER);
+    if (v.__jhControls !== undefined) {
+      v.controls = v.__jhControls;
+      delete v.__jhControls;
+    }
   }
 
   function postVideo(force) {
+    if (!activeVid) activeVid = findBestVideo();
     if (!activeVid) return;
     const now = Date.now();
     if (!force && now - lastPost < EVERY_MS) {
@@ -62,6 +139,7 @@
     lastPost = now;
     const v = activeVid;
     const src = v.currentSrc || v.src || '';
+    const fs = fsElement();
     send({
       type: 'videoState',
       playing: !v.paused && !v.ended,
@@ -70,16 +148,36 @@
       rate: v.playbackRate || 1,
       src: directSrc(src),
       page: location.href,
-      fullscreen: !!(document.fullscreenElement || document.webkitFullscreenElement),
+      fullscreen: !!(fs && (fs === v || (fs.contains && fs.contains(v)))),
       title: document.title || ''
     });
   }
+
+  function applyFullscreenCover() {
+    const fs = fsElement();
+    if (!fs) {
+      fillMode = false;
+      if (activeVid) restore(activeVid);
+      postVideo(true);
+      return;
+    }
+    const cand = findBestVideo(fs) || activeVid || findBestVideo();
+    if (cand) {
+      activeVid = cand;
+      cover(activeVid, fs !== activeVid);
+    }
+    postVideo(true);
+  }
+
+  document.addEventListener('fullscreenchange', applyFullscreenCover, true);
+  document.addEventListener('mozfullscreenchange', applyFullscreenCover, true);
 
   const isVid = (e) => e.target && e.target.tagName === 'VIDEO';
   document.addEventListener('play', (e) => {
     if (!isVid(e)) return;
     activeVid = e.target;
-    postVideo(true);
+    if (fsElement()) applyFullscreenCover();
+    else postVideo(true);
   }, true);
   document.addEventListener('loadedmetadata', (e) => {
     if (!isVid(e)) return;
@@ -97,22 +195,55 @@
     if (e.target === activeVid && !activeVid.paused) postVideo(false);
   }, true);
 
-  try {
-    const vids = document.querySelectorAll('video');
-    for (let i = 0; i < vids.length; i++) {
-      if (hasRealMedia(vids[i])) { activeVid = vids[i]; postVideo(true); break; }
-    }
-  } catch (_) {}
+  const initial = findBestVideo();
+  if (initial && hasRealMedia(initial)) {
+    activeVid = initial;
+    if (fsElement()) applyFullscreenCover();
+    else postVideo(true);
+  }
+
+  function seek(v, t) {
+    const end = isFinite(v.duration) ? v.duration : t;
+    v.currentTime = Math.max(0, Math.min(t, end));
+  }
+
+  function enterFullscreen() {
+    const v = activeVid || findBestVideo();
+    if (!v) return;
+    activeVid = v;
+    cover(v, false);
+    if (v.paused && v.play) { try { v.play().catch(() => {}); } catch (_) {} }
+    try {
+      const req = v.requestFullscreen
+        ? v.requestFullscreen({ navigationUI: 'hide' })
+        : (v.mozRequestFullScreen ? v.mozRequestFullScreen() : null);
+      if (req && req.catch) req.catch(() => postVideo(true));
+    } catch (_) {}
+    postVideo(true);
+  }
 
   function handleVideoCmd(m) {
+    if (!m) return;
+    if (!activeVid) activeVid = findBestVideo();
     const v = activeVid;
-    if (!v || !m) return;
     switch (m.cmd) {
-      case 'pause': v.pause(); break;
-      case 'toggle': if (v.paused || v.ended) v.play().catch(() => {}); else v.pause(); break;
-      case 'seekBy': v.currentTime = Math.max(0, (v.currentTime || 0) + (m.s || 0)); break;
-      case 'seekTo': v.currentTime = Math.max(0, m.t || 0); break;
-      case 'rate': v.playbackRate = m.v || 1; break;
+      case 'enter': enterFullscreen(); break;
+      case 'coverFs': applyFullscreenCover(); break;
+      case 'state': postVideo(true); break;
+      case 'fit':
+        fillMode = (typeof m.fill === 'boolean') ? m.fill : !fillMode;
+        if (fsElement() && v) cover(v, fsElement() !== v);
+        break;
+      case 'pause': if (v) v.pause(); break;
+      case 'toggle': if (v) { if (v.paused || v.ended) v.play().catch(() => {}); else v.pause(); } break;
+      case 'replay': if (v) { v.currentTime = 0; v.play().catch(() => {}); } break;
+      case 'seekBy': if (v) seek(v, (v.currentTime || 0) + (m.s || 0)); break;
+      case 'seekTo': if (v) seek(v, m.t || 0); break;
+      case 'rate': if (v) v.playbackRate = m.v || 1; break;
+      case 'exit':
+        if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+        else if (document.mozFullScreenElement && document.mozCancelFullScreen) document.mozCancelFullScreen();
+        break;
     }
   }
 
