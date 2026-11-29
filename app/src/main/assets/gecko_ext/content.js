@@ -55,7 +55,8 @@
         const r = v.getBoundingClientRect();
         const area = r.width * r.height;
         const hasSrc = !!(v.currentSrc || v.src || v.srcObject || (v.querySelector && v.querySelector('source[src]')));
-        const score = area + (hasSrc ? 10000 : 0) + (!v.paused && !v.ended ? 1000000 : 0) + ((v.videoWidth || 0) > 0 ? 50000 : 0);
+        const audible = !v.muted && (v.volume === undefined || v.volume > 0);
+        const score = area + (hasSrc ? 10000 : 0) + (audible ? 200000 : 0) + (!v.paused && !v.ended ? 1000000 : 0) + ((v.videoWidth || 0) > 0 ? 50000 : 0);
         if (score > bestScore) { bestScore = score; best = v; }
       }
       if (best) return best;
@@ -143,6 +144,9 @@
     send({
       type: 'videoState',
       playing: !v.paused && !v.ended,
+      ended: !!v.ended,
+      muted: !!(v.muted || v.volume === 0),
+      loop: !!v.loop,
       time: v.currentTime || 0,
       duration: isFinite(v.duration) ? v.duration : -1,
       rate: v.playbackRate || 1,
@@ -191,6 +195,13 @@
   for (const ev of ['pause', 'ended', 'ratechange', 'seeked', 'durationchange']) {
     document.addEventListener(ev, (e) => { if (e.target === activeVid) postVideo(true); }, true);
   }
+  document.addEventListener('volumechange', (e) => {
+    if (!isVid(e)) return;
+    if (e.target === activeVid || (!e.target.muted && e.target.volume > 0 && !e.target.paused)) {
+      activeVid = e.target;
+      postVideo(true);
+    }
+  }, true);
   document.addEventListener('timeupdate', (e) => {
     if (e.target === activeVid && !activeVid.paused) postVideo(false);
   }, true);

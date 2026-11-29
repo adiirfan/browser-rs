@@ -147,6 +147,14 @@ public final class MediaSessionHelper {
         } catch (Throwable ignored) {}
     }
 
+    public boolean isActive() {
+        try {
+            return notifPosted && session.isActive();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public void clear() {
         try {
             notifPosted = false;

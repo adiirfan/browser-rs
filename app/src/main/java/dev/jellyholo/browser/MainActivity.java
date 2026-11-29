@@ -163,6 +163,7 @@ public class MainActivity extends Activity {
     private MediaSessionHelper mediaSession;
     private EmbeddedVideoPlayer embeddedPlayer;
     private volatile long activeVideoTabId = -1;
+    private volatile long mediaSessionTabId = -1;
     private int prePlayerOrientation = Configuration.ORIENTATION_UNDEFINED;
     private boolean playerRotated = false;
     private boolean inPlayerSession = false;
@@ -509,6 +510,9 @@ public class MainActivity extends Activity {
             case "videoState": {
                 if (ts.tabId != activeTabId || (embeddedPlayer != null && embeddedPlayer.isActive())) return;
                 boolean playing = o.optBoolean("playing", false);
+                boolean ended = o.optBoolean("ended", false);
+                boolean muted = o.optBoolean("muted", false);
+                boolean loop = o.optBoolean("loop", false);
                 double time = o.optDouble("time", 0.0);
                 double dur = o.optDouble("duration", -1.0);
                 float rate = (float) o.optDouble("rate", 1.0);
@@ -519,9 +523,22 @@ public class MainActivity extends Activity {
                 activeVideoTabId = ts.tabId;
                 nativeVideoState(ts.tabId, playing, (float) time, (float) dur, rate, title, page, src, fs);
                 if (mediaSession != null) {
-                    String host = extractHost(page);
-                    mediaSession.update(title, host, playing, (long) (time * 1000.0),
-                            dur > 0 ? (long) (dur * 1000.0) : -1L, rate);
+                    boolean decorative = muted || (loop && dur > 0 && dur < 20.0 && !fs);
+                    boolean owned = mediaSessionTabId == ts.tabId && mediaSession.isActive();
+                    if (playing && !ended && (fs || !decorative)) {
+                        mediaSessionTabId = ts.tabId;
+                        String host = extractHost(page);
+                        mediaSession.update(title, host, true, (long) (time * 1000.0),
+                                dur > 0 ? (long) (dur * 1000.0) : -1L, rate);
+                    } else if (owned) {
+                        if ((ended || muted) && !fs) {
+                            clearWebMediaSessionIfOwned(ts.tabId);
+                        } else {
+                            String host = extractHost(page);
+                            mediaSession.update(title, host, playing, (long) (time * 1000.0),
+                                    dur > 0 ? (long) (dur * 1000.0) : -1L, rate);
+                        }
+                    }
                 }
                 break;
             }
@@ -821,9 +838,19 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void clearWebMediaSessionIfOwned(long tabId) {
+        if (mediaSessionTabId == tabId && (embeddedPlayer == null || !embeddedPlayer.isActive())) {
+            mediaSessionTabId = -1;
+            if (mediaSession != null) mediaSession.clear();
+        }
+    }
+
     public void onSwitchWebView(long tabId) {
         main.post(() -> {
             activeTabId = tabId;
+            if (mediaSessionTabId >= 0 && mediaSessionTabId != tabId) {
+                clearWebMediaSessionIfOwned(mediaSessionTabId);
+            }
             TabSession ts = tabSessions.get(tabId);
             if (ts != null) {
                 attachActiveSession(ts);
@@ -852,6 +879,7 @@ public class MainActivity extends Activity {
 
     public void onCloseWebView(long tabId) {
         main.post(() -> {
+            clearWebMediaSessionIfOwned(tabId);
             TabSession ts = tabSessions.remove(tabId);
             pageUrls.remove(tabId);
             sniffedStreams.remove(tabId);
@@ -1774,6 +1802,7 @@ public class MainActivity extends Activity {
                 ts.url = u;
                 pageUrls.put(tabId, u);
                 sniffedStreams.remove(tabId);
+                clearWebMediaSessionIfOwned(tabId);
                 nativePageStarted(tabId, u);
                 maybeSniffMediaUrl(tabId, u);
             }
