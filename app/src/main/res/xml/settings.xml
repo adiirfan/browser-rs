@@ -179,6 +179,12 @@
 
         <Preference
             app:iconSpaceReserved="false"
+            app:key="key_check_update"
+            app:summary="@string/pref_update_summary"
+            app:title="@string/pref_update_title" />
+
+        <Preference
+            app:iconSpaceReserved="false"
             app:key="key_licenses"
             app:summary="@string/pref_licenses_summary"
             app:title="@string/pref_licenses_title" />

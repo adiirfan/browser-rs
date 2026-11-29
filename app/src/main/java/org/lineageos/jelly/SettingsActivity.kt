@@ -8,6 +8,7 @@ package org.lineageos.jelly
 import android.content.DialogInterface
 import android.content.Intent
 import android.graphics.drawable.ColorDrawable
+import android.os.Build
 import android.os.Bundle
 import org.lineageos.jelly.adblock.ElementRules
 import android.view.MenuItem
@@ -29,6 +30,11 @@ import com.google.android.material.checkbox.MaterialCheckBox
 import org.lineageos.jelly.adblock.AdBlock
 import org.lineageos.jelly.adblock.BlockListsActivity
 import org.lineageos.jelly.utils.SharedPreferencesExt
+import org.lineageos.jelly.download.DownloadService
+import org.lineageos.jelly.downloads.DownloadsActivity
+import org.lineageos.jelly.update.AppUpdate
+import org.lineageos.jelly.utils.TabUtils
+import org.lineageos.jelly.ytdlp.YtDlpUpdate
 import org.lineageos.jelly.ytdlp.Outcome
 import org.lineageos.jelly.ytdlp.YtDlpRuntime
 import androidx.lifecycle.lifecycleScope
@@ -133,6 +139,11 @@ class SettingsActivity : AppCompatActivity() {
                     true
                 }
 
+                "key_check_update" -> {
+                    checkForUpdate(preference)
+                    true
+                }
+
                 "key_licenses" -> {
                     startActivity(Intent(requireContext(), LicensesActivity::class.java))
                     true
@@ -161,6 +172,59 @@ class SettingsActivity : AppCompatActivity() {
                     super.onPreferenceTreeClick(preference)
                 }
             }
+        }
+
+        /** Asks GitHub for the latest release; only ever on this tap. */
+        private fun checkForUpdate(preference: Preference) {
+            val context = requireContext()
+            val current = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName
+            }.getOrNull() ?: "0"
+            preference.summary = getString(R.string.pref_update_checking)
+            preference.isEnabled = false
+            lifecycleScope.launch {
+                val result = withContext(Dispatchers.IO) { AppUpdate.check(current, YtDlpUpdate::httpFetch) }
+                if (!isAdded) return@launch
+                preference.isEnabled = true
+                preference.summary = when (result) {
+                    is AppUpdate.Result.UpToDate -> getString(R.string.pref_update_latest, result.version)
+                    is AppUpdate.Result.Failed -> getString(R.string.pref_update_failed)
+                    is AppUpdate.Result.Available -> {
+                        offerUpdate(result.release)
+                        getString(R.string.update_available_title, result.release.version)
+                    }
+                }
+            }
+        }
+
+        private fun offerUpdate(release: AppUpdate.Release) {
+            val context = requireContext()
+            val dialog = AlertDialog.Builder(context)
+                .setTitle(getString(R.string.update_available_title, release.version))
+                .setMessage(release.notes)
+                .setNegativeButton(R.string.update_not_now, null)
+                .setNeutralButton(R.string.update_see_github) { _, _ ->
+                    TabUtils.openInNewTab(context, release.pageUrl)
+                }
+            val apkUrl = release.apkUrl
+            if (apkUrl != null) {
+                dialog.setPositiveButton(R.string.update_download) { _, _ -> downloadUpdate(release, apkUrl) }
+            }
+            dialog.show()
+        }
+
+        /** Saves the new version through the browser's own downloads; tapping it there installs it. */
+        private fun downloadUpdate(release: AppUpdate.Release, apkUrl: String) {
+            val context = requireContext()
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                // Older Android: the page downloads it the usual way
+                TabUtils.openInNewTab(context, apkUrl)
+                return
+            }
+            val name = release.apkName ?: "jelly-holo-${release.version}.apk"
+            DownloadService.start(context, apkUrl, name, "application/vnd.android.package-archive", null, null, null)
+            Toast.makeText(context, getString(R.string.update_downloading, release.version), Toast.LENGTH_LONG).show()
+            startActivity(Intent(context, DownloadsActivity::class.java))
         }
 
         /** Runs yt-dlp once to show its version, which also shows it works here. */

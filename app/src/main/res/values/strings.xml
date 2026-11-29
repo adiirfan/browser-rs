@@ -310,6 +310,16 @@
     <string name="private_tab_note_old">Private tab. Cookies are off here, so sites can\'t keep you signed in. Update Android System WebView to sign in privately.</string>
     <string name="tab_private_label">Private</string>
     <string name="pref_version_title">Version</string>
+    <string name="pref_update_title">Check for updates</string>
+    <string name="pref_update_summary">Asks GitHub for the latest version</string>
+    <string name="pref_update_checking">Checking…</string>
+    <string name="pref_update_latest">You have the latest version (%1$s)</string>
+    <string name="pref_update_failed">Couldn\'t check. Check your connection and try again.</string>
+    <string name="update_available_title">Jelly Holo %1$s is available</string>
+    <string name="update_download">Download</string>
+    <string name="update_see_github">See on GitHub</string>
+    <string name="update_not_now">Not now</string>
+    <string name="update_downloading">Downloading Jelly Holo %1$s. Tap it on the Downloads page to install.</string>
     <string name="pref_licenses_title">Open-source licences</string>
     <string name="pref_licenses_summary">Jelly Holo is Apache 2.0, built on LineageOS Jelly. See every part it includes.</string>
     <string name="licenses_title">Open-source licences</string>
