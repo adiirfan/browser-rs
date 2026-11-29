@@ -762,7 +762,12 @@ fn draw_settings_screen(
     let hb = st.header_bottom();
 
     let s = &st.store.settings;
-    let rows: [(&str, String, Option<bool>); 12] = [
+        let upd_sub = if st.update_status.is_empty() {
+            "Holo Browser v2.1.1 · adiirfan/browser-rs".into()
+        } else {
+            st.update_status.clone()
+        };
+        let rows: [(&str, String, Option<bool>); 12] = [
         ("Search engine", format!("{} (tap to switch)", s.search_engine.name()), None),
         ("Homepage", display_url(&s.homepage), None),
         ("Ad & tracker blocker", "Powered by Rust adblock engine".into(), Some(s.adblock_enabled)),
@@ -774,7 +779,7 @@ fn draw_settings_screen(
         ("Send Do Not Track", "Include DNT: 1 header on requests".into(), Some(s.do_not_track)),
         ("Clear cache & cookies", "Free cached web files and sessions".into(), None),
         ("Clear browsing history", format!("{} entries saved", st.store.history.len()), None),
-        ("Check for updates", "Holo Browser v2.1.0 · adiirfan/browser-rs".into(), None),
+        ("Check for updates", upd_sub, None),
     ];
 
     let row_h = 60.0 * d;

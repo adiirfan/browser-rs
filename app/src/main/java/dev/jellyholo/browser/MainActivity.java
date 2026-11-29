@@ -869,24 +869,7 @@ public class MainActivity extends Activity {
     }
 
     public void onCheckForUpdates() {
-        netPool.execute(() -> {
-            try {
-                String body = httpGetString("https://api.github.com/repos/adiirfan/browser-rs/releases/latest", 8000);
-                if (body == null) {
-                    nativeToast("Update check failed");
-                    return;
-                }
-                JSONObject o = new JSONObject(body);
-                String tag = o.optString("tag_name", "");
-                if (tag.isEmpty() || tag.equals("v2.1.0") || tag.equals("2.1.0")) {
-                    nativeToast("Holo Browser v2.1.0 is up to date");
-                } else {
-                    nativeToast("Latest release: " + tag);
-                }
-            } catch (Throwable t) {
-                nativeToast("Could not reach GitHub");
-            }
-        });
+        main.post(() -> Updater.onTap(this, (subtitle, toast) -> nativeUpdateStatus(subtitle, toast)));
     }
 
     public void onShowPromptDialog(int kind, String title, String hint1, String val1, String hint2, String val2) {
@@ -1664,6 +1647,7 @@ public class MainActivity extends Activity {
     private static native void nativeCompileBlockLists(String[] ids, String[] bodies, String[] errors);
     private static native void nativeSuggestionsLoaded(String query, String body);
     private static native void nativeToast(String msg);
+    private static native void nativeUpdateStatus(String status, String toast);
     private static native void nativeDialogResult(int kind, String a, String b);
     private static native void nativeTorrentStats(String json);
     private static native void nativeVideoFormats(String pageUrl, String title, String formatsJson, String error);

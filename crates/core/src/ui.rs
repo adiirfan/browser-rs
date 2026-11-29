@@ -316,6 +316,7 @@ pub struct BrowserState {
     pub touch: TouchTrack,
 
     pub toast: Option<(String, Instant)>,
+    pub update_status: String,
     pub cmds: Vec<AppCmd>,
     last_wv_layout: Option<(bool, bool, i32, i32)>,
 }
@@ -353,6 +354,7 @@ impl BrowserState {
             last_frame: Instant::now(),
             touch: TouchTrack::default(),
             toast: None,
+            update_status: String::new(),
             cmds: Vec::new(),
             last_wv_layout: None,
         }
@@ -2427,7 +2429,6 @@ impl BrowserState {
             }
             11 => {
                 self.cmds.push(AppCmd::CheckForUpdates);
-                self.toast("Checking GitHub releases...");
             }
             _ => {}
         }

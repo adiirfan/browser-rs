@@ -10,8 +10,8 @@ android {
         applicationId = "dev.jellyholo.browser"
         minSdk = 26
         targetSdk = 36
-        versionCode = 12
-        versionName = "2.1.0"
+        versionCode = 13
+        versionName = "2.1.1"
         ndk { abiFilters += "arm64-v8a" }
     }
 

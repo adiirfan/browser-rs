@@ -97,6 +97,7 @@ enum Msg {
     },
     SuggestionsLoaded { query: String, body: String },
     Toast(String),
+    UpdateStatus { status: String, toast: String },
     DialogResult { kind: i32, a: String, b: String },
     TorrentStats(String),
     VideoFormats { page_url: String, title: String, formats_json: String, error: String },
@@ -415,6 +416,13 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 }
                 Msg::Toast(msg) => {
                     state.toast(msg);
+                    dirty = true;
+                }
+                Msg::UpdateStatus { status, toast } => {
+                    state.update_status = status;
+                    if !toast.is_empty() {
+                        state.toast(toast);
+                    }
                     dirty = true;
                 }
                 Msg::DialogResult { kind, a, b } => {
@@ -1591,6 +1599,22 @@ pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativePlayerCompl
     _cls: JClass<'_>,
 ) {
     send(Msg::PlayerCompleted);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeUpdateStatus(
+    mut env: EnvUnowned<'_>,
+    _cls: JClass<'_>,
+    status: JString<'_>,
+    toast: JString<'_>,
+) {
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        send(Msg::UpdateStatus {
+            status: jstr(env, &status),
+            toast: jstr(env, &toast),
+        });
+        Ok(())
+    });
 }
 
 #[unsafe(no_mangle)]
