@@ -2,11 +2,14 @@ package dev.jellyholo.browser;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -82,6 +85,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Thin zero-dependency Android host for Holo Browser v2.0:
@@ -97,7 +102,12 @@ public class MainActivity extends Activity {
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     private static final int REQ_FILE_CHOOSER = 201;
+    private static final Pattern SHARED_WEB_LINK =
+            Pattern.compile("https?://[^\\s<>\"\\p{Cntrl}]+", Pattern.CASE_INSENSITIVE);
 
+    private ManagedDownloads managedDownloads;
+    private final Map<Long, WebView> blobDownloadViews = new HashMap<>();
+    private long nextBlobToken = 1L;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService netPool = Executors.newFixedThreadPool(4);
     private final Map<Long, WebView> webViews = new HashMap<>();
@@ -121,6 +131,7 @@ public class MainActivity extends Activity {
         boolean hasCommittedPage = false;
         boolean closeRequested = false;
         String pendingStartedUrl = null;
+        String pendingHistoryUrl = null;
         String pendingTitle = null;
         int pendingProgress = -1;
         String pendingFinishedUrl = null;
@@ -354,6 +365,7 @@ public class MainActivity extends Activity {
         });
 
         String initialUrl = extractIntentUrl(getIntent());
+        managedDownloads = new ManagedDownloads(this, main, MainActivity::nativeDownloadProgress);
         nativeInit(this, getFilesDir().getAbsolutePath(), density, initialUrl);
     }
 
@@ -378,10 +390,27 @@ public class MainActivity extends Activity {
     }
 
     private String extractIntentUrl(Intent intent) {
-        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
-            return intent.getData().toString();
+        if (intent == null) return "";
+        if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
+            Uri uri = intent.getData().normalizeScheme();
+            if (isWebLink(uri) || "magnet".equals(uri.getScheme())) return uri.toString();
+        }
+        if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            if (shared != null) {
+                Matcher links = SHARED_WEB_LINK.matcher(shared);
+                while (links.find()) {
+                    Uri uri = Uri.parse(links.group()).normalizeScheme();
+                    if (isWebLink(uri)) return uri.toString();
+                }
+            }
         }
         return "";
+    }
+
+    private static boolean isWebLink(Uri uri) {
+        return uri != null && ("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                && uri.getHost() != null && !uri.getHost().isEmpty();
     }
 
     private void handleBackPressed() {
@@ -471,8 +500,15 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        managedDownloads.start();
+    }
+
+    @Override
     protected void onStop() {
         super.onStop();
+        managedDownloads.stop();
         nativeAppBackground();
     }
 
@@ -507,6 +543,7 @@ public class MainActivity extends Activity {
         popupOpenerTab.clear();
         incognitoTabs.clear();
         wipeIncognitoProfile();
+        blobDownloadViews.clear();
         netPool.shutdownNow();
         super.onDestroy();
     }
@@ -606,7 +643,7 @@ public class MainActivity extends Activity {
             tabBindings.put(tabId, binding);
             webContainer.addView(wv);
             boolean isAct = tabId == activeTabId;
-            wv.setVisibility(isAct ? View.VISIBLE : View.GONE);
+            wv.setVisibility(isAct ? View.VISIBLE : View.INVISIBLE);
             if (!isAct) {
                 wv.onPause();
             }
@@ -643,7 +680,7 @@ public class MainActivity extends Activity {
             }
             webContainer.addView(popupWv);
             boolean isAct = tabId == activeTabId;
-            popupWv.setVisibility(isAct ? View.VISIBLE : View.GONE);
+            popupWv.setVisibility(isAct ? View.VISIBLE : View.INVISIBLE);
             if (binding.pendingStartedUrl != null) {
                 String u = binding.pendingStartedUrl;
                 binding.pendingStartedUrl = null;
@@ -660,6 +697,10 @@ public class MainActivity extends Activity {
                 String t = binding.pendingTitle;
                 binding.pendingTitle = null;
                 nativePageTitle(tabId, t);
+            }
+            if (binding.pendingHistoryUrl != null) {
+                reportHistoryUpdate(popupWv, tabId, binding.pendingHistoryUrl);
+                binding.pendingHistoryUrl = null;
             }
             if (binding.pendingFinishedUrl != null) {
                 String finUrl = binding.pendingFinishedUrl;
@@ -698,9 +739,12 @@ public class MainActivity extends Activity {
                 long id = e.getKey();
                 boolean isAct = id == tabId;
                 boolean keepResumed = isAct || (openerOfActive != null && id == openerOfActive);
-                e.getValue().setVisibility(isAct ? View.VISIBLE : View.GONE);
-                if (keepResumed) e.getValue().onResume();
-                else e.getValue().onPause();
+                WebView view = e.getValue();
+                // Keep background tabs laid out and resume the selected WebView before showing it.
+                if (keepResumed) view.onResume();
+                view.setVisibility(isAct ? View.VISIBLE : View.INVISIBLE);
+                if (isAct) view.postInvalidateOnAnimation();
+                if (!keepResumed) view.onPause();
             }
         });
     }
@@ -1011,53 +1055,28 @@ public class MainActivity extends Activity {
         });
     }
 
-    public void onStartDownload(long id, String urlStr, String filename, String mime) {
-        netPool.execute(() -> {
-            HttpURLConnection conn = null;
-            try {
-                URL url = new URL(urlStr);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(30000);
-                conn.setInstanceFollowRedirects(true);
-                String cookies = CookieManager.getInstance().getCookie(urlStr);
-                if (cookies != null) conn.setRequestProperty("Cookie", cookies);
-                conn.connect();
-                int code = conn.getResponseCode();
-                if (code >= 400) {
-                    nativeDownloadProgress(id, 0, 0, "", 2, "HTTP " + code);
+    public void onStartDownload(long id, String urlStr, String filename, String mime, long blobToken) {
+        main.post(() -> {
+            if (urlStr.startsWith("blob:")) {
+                WebView source = blobToken == 0 ? webViews.get(activeTabId) : blobDownloadViews.remove(blobToken);
+                File directory = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                if (source == null || directory == null || netPool.isShutdown()) {
+                    nativeDownloadProgress(id, 0, 0, "", 2, "The download page or storage is unavailable");
                     return;
                 }
-                long total = conn.getContentLengthLong();
-                if (total < 0) total = 0;
-                File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                if (!dlDir.exists()) dlDir.mkdirs();
-                File dst = uniqueFile(dlDir, filename);
-
-                long done = 0;
-                long lastReport = 0;
-                try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(dst)) {
-                    byte[] buf = new byte[16384];
-                    int r;
-                    while ((r = in.read(buf)) != -1) {
-                        out.write(buf, 0, r);
-                        done += r;
-                        long now = System.currentTimeMillis();
-                        if (now - lastReport > 180) {
-                            lastReport = now;
-                            nativeDownloadProgress(id, done, total, dst.getAbsolutePath(), 0, "");
-                        }
-                    }
-                }
-                MediaScannerConnection.scanFile(this, new String[]{dst.getAbsolutePath()},
-                        mime != null && !mime.isEmpty() ? new String[]{mime} : null, null);
-                nativeDownloadProgress(id, done, Math.max(done, total), dst.getAbsolutePath(), 1, "");
-            } catch (Throwable t) {
-                nativeDownloadProgress(id, 0, 0, "", 2, t.getMessage() != null ? t.getMessage() : "Error");
-            } finally {
-                if (conn != null) conn.disconnect();
+                netPool.execute(() -> WebViewBlobDownload.save(source, main, urlStr, filename, directory, id,
+                        MainActivity::nativeDownloadProgress));
+                return;
             }
+            WebView view = webViews.get(activeTabId);
+            String userAgent = view == null ? null : view.getSettings().getUserAgentString();
+            String cookies = CookieManager.getInstance().getCookie(urlStr);
+            managedDownloads.enqueue(id, Uri.parse(urlStr), filename, mime, userAgent, cookies);
         });
+    }
+
+    public void onForgetManagedDownload(long id) {
+        main.post(() -> managedDownloads.forget(id));
     }
 
     public void onOpenDownload(String path, String mime) {
@@ -1068,7 +1087,7 @@ public class MainActivity extends Activity {
                     nativeToast("File not found");
                     return;
                 }
-                Uri uri = DownloadFileProvider.uriForFile(getPackageName() + ".downloads", f);
+                Uri uri = DownloadFileProvider.uriForFile(this, f);
                 Intent i = new Intent(Intent.ACTION_VIEW);
                 i.setDataAndType(uri, (mime != null && !mime.isEmpty() && !mime.equals("*/*")) ? mime : "*/*");
                 i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -1503,8 +1522,39 @@ public class MainActivity extends Activity {
 
     // --- WebView Setup ---
 
+    private boolean launchBrowsableActivity(Uri uri, String packageName) {
+        if (uri == null || uri.getScheme() == null || getPackageName().equals(packageName)) return false;
+        Intent target = new Intent(Intent.ACTION_VIEW, uri.normalizeScheme())
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .setPackage(packageName);
+        if (isWebLink(target.getData()) && packageName == null) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                target.addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER | Intent.FLAG_ACTIVITY_REQUIRE_DEFAULT);
+            } else {
+                ResolveInfo resolved = getPackageManager().resolveActivity(target,
+                        PackageManager.MATCH_DEFAULT_ONLY | PackageManager.GET_RESOLVED_FILTER);
+                if (resolved == null || resolved.activityInfo == null || resolved.filter == null
+                        || resolved.filter.countDataAuthorities() == 0
+                        || getPackageName().equals(resolved.activityInfo.packageName)) return false;
+                target.setPackage(resolved.activityInfo.packageName);
+            }
+        }
+        try {
+            startActivity(target);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            return false;
+        }
+    }
+
+    private void reportHistoryUpdate(WebView view, long tid, String url) {
+        pageUrls.put(tid, url);
+        nativeHistoryUpdated(tid, url, view.canGoBack(), view.canGoForward());
+    }
+
     private void reportPageFinished(WebView view, long tid, String url) {
-        String u = url != null ? url : "";
+        if (url == null || !url.equals(view.getUrl())) return;
+        String u = url;
         pageUrls.put(tid, u);
         String title = view.getTitle() != null ? view.getTitle() : "";
         String host = "";
@@ -1545,6 +1595,7 @@ public class MainActivity extends Activity {
     }
 
     private void configureWebView(WebView wv, TabBinding binding) {
+        WebViewBlobDownload.captureBeforeRevocation(wv);
         final boolean incognito = binding.incognito;
         boolean hasIsolatedProfile = incognito && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
         WebSettings ws = wv.getSettings();
@@ -1636,7 +1687,12 @@ public class MainActivity extends Activity {
 
         wv.setDownloadListener((url, ua, contentDisposition, mimetype, contentLength) -> {
             String name = URLUtil.guessFileName(url, contentDisposition, mimetype);
-            nativeDownloadRequested(url, name != null ? name : "", mimetype != null ? mimetype : "");
+            long blobToken = 0;
+            if (url != null && url.startsWith("blob:")) {
+                blobToken = nextBlobToken++;
+                blobDownloadViews.put(blobToken, wv);
+            }
+            nativeDownloadRequested(nonNull(url), nonNull(name), nonNull(mimetype), blobToken);
         });
 
         wv.setOnLongClickListener(v -> {
@@ -1690,7 +1746,7 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
-                if (req == null || req.getUrl() == null) return false;
+                if (req == null || req.getUrl() == null || !req.isForMainFrame()) return false;
                 long tid = binding.tabId > 0 ? binding.tabId : binding.parentTabId;
                 Uri u = req.getUrl();
                 String s = u.toString();
@@ -1717,21 +1773,52 @@ public class MainActivity extends Activity {
                         }
                         return true;
                     }
+                    if ((req.hasGesture() || req.isRedirect()) && launchBrowsableActivity(u, null)) {
+                        if (binding.isPopup && !binding.hasCommittedPage) requestCloseBinding(binding);
+                        return true;
+                    }
                     return false;
                 }
-                // External schemes (mailto:, tel:, intent://, etc.)
-                try {
-                    Intent ext = scheme.equals("intent")
-                            ? Intent.parseUri(s, Intent.URI_INTENT_SCHEME)
-                            : new Intent(Intent.ACTION_VIEW, u);
-                    ext.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(ext);
-                    if (binding.isPopup && !binding.hasCommittedPage) {
+                if (scheme.equals("about") || scheme.equals("blob") || scheme.equals("data")) return false;
+                if (req.hasGesture() || req.isRedirect()) {
+                    boolean launched = false;
+                    if (scheme.equals("intent")) {
+                        try {
+                            Intent parsed = Intent.parseUri(s, Intent.URI_INTENT_SCHEME);
+                            launched = launchBrowsableActivity(parsed.getData(), parsed.getPackage());
+                            Uri fallback = Uri.parse(nonNull(parsed.getStringExtra("browser_fallback_url")))
+                                    .normalizeScheme();
+                            if (!launched && isWebLink(fallback)) {
+                                String from = tid > 0 ? pageUrls.getOrDefault(tid, "") : binding.openerUrl;
+                                if (tid > 0 && nativeShouldBlockPage(tid, fallback.toString(), from)) {
+                                    nativeToast("Blocked ad redirect");
+                                } else {
+                                    view.loadUrl(fallback.toString());
+                                    return true;
+                                }
+                            }
+                        } catch (java.net.URISyntaxException e) {
+                            Log.w(TAG, "Invalid app link");
+                        }
+                    } else {
+                        launched = launchBrowsableActivity(u, null);
+                    }
+                    if (launched && binding.isPopup && !binding.hasCommittedPage) {
                         requestCloseBinding(binding);
                     }
-                    return true;
-                } catch (Throwable ignored) {
-                    return true;
+                    if (!launched) nativeToast("No app could open this link");
+                }
+                return true;
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                if (url == null || url.isEmpty()) return;
+                long tid = binding.tabId;
+                if (tid > 0) {
+                    reportHistoryUpdate(view, tid, url);
+                } else {
+                    binding.pendingHistoryUrl = url;
                 }
             }
 
@@ -1976,20 +2063,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static File uniqueFile(File dir, String name) {
-        String safe = (name == null || name.trim().isEmpty()) ? "download.bin" : name.replaceAll("[/\\\\:*?\"<>|]", "_");
-        File f = new File(dir, safe);
-        if (!f.exists()) return f;
-        int dot = safe.lastIndexOf('.');
-        String stem = dot > 0 ? safe.substring(0, dot) : safe;
-        String ext = dot > 0 ? safe.substring(dot) : "";
-        for (int i = 1; i < 999; i++) {
-            File cand = new File(dir, stem + " (" + i + ")" + ext);
-            if (!cand.exists()) return cand;
-        }
-        return new File(dir, stem + "_" + System.currentTimeMillis() + ext);
-    }
-
     private static String nonNull(String s) { return s != null ? s : ""; }
 
     private void showKeyboard(View v) {
@@ -2020,6 +2093,7 @@ public class MainActivity extends Activity {
     private static native void nativeFindTextChanged(String text);
     private static native void nativeFindResults(int active, int total);
     private static native void nativePageStarted(long tabId, String url);
+    private static native void nativeHistoryUpdated(long tabId, String url, boolean canBack, boolean canForward);
     private static native void nativePageProgress(long tabId, int progress);
     private static native void nativePageTitle(long tabId, String title);
     private static native void nativePageFinished(
@@ -2028,7 +2102,7 @@ public class MainActivity extends Activity {
             String validFrom, String validUntil);
     private static native void nativeTabThumb(long tabId, byte[] rgba);
     private static native void nativeLongPressLink(String url, boolean isImage);
-    private static native void nativeDownloadRequested(String url, String filename, String mime);
+    private static native void nativeDownloadRequested(String url, String filename, String mime, long blobToken);
     private static native void nativeDownloadProgress(long id, long done, long total, String path, int statusCode, String error);
     private static native void nativePickerSelection(String label);
     private static native void nativePickerCommitted(String selector);

@@ -222,8 +222,9 @@ pub enum AppCmd {
     InjectHideCss { tab_id: u64, css: String },
     FetchSuggestions { query: String, engine_url: String },
     UpdateBlockLists,
-    StartDownload { id: u64, url: String, filename: String, mime: String },
+    StartDownload { id: u64, url: String, filename: String, mime: String, blob_token: u64 },
     OpenDownload { path: String, mime: String },
+    ForgetManagedDownload(u64),
     ShareText(String),
     CopyText(String),
     ClearBrowserData { cache: bool, cookies: bool },
@@ -1152,8 +1153,8 @@ impl BrowserState {
         self.ensure_tab_loaded(idx);
         let id = self.tabs[idx].id;
         self.cmds.push(AppCmd::SwitchWebView { tab_id: id });
-        self.save_session_snapshot();
         self.sync_webview_layout();
+        self.save_session_snapshot();
     }
 
     pub fn close_tab(&mut self, idx: usize) {
@@ -1509,6 +1510,18 @@ impl BrowserState {
         }
     }
 
+    pub fn on_history_updated(&mut self, tab_id: u64, url: String, can_back: bool, can_forward: bool) {
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            let save = tab.url != url && !tab.incognito;
+            tab.url = url;
+            tab.can_back = can_back;
+            tab.can_forward = can_forward;
+            if save {
+                self.save_session_snapshot();
+            }
+        }
+    }
+
     pub fn on_page_progress(&mut self, tab_id: u64, progress: i32) {
         if let Some(tab) = self.tab_by_id_mut(tab_id) {
             tab.progress = progress.clamp(0, 100);
@@ -1566,28 +1579,30 @@ impl BrowserState {
         self.store.total_blocked = self.store.total_blocked.saturating_add(1);
     }
 
-    pub fn on_download_requested(&mut self, url: String, filename: String, mime: String, now_ms: u64) {
-        if url.starts_with("magnet:") {
-            self.start_magnet_torrent(url);
-            return;
-        }
-        if is_hls_playlist_url(&url) || mime.eq_ignore_ascii_case("application/vnd.apple.mpegurl")
-            || mime.eq_ignore_ascii_case("application/x-mpegurl")
-        {
-            let title = if filename.trim().is_empty() {
-                crate::url::filename_from_url(&url)
-            } else {
-                filename
-            };
-            self.open_embedded_player(title, url.clone(), url, 0, false);
-            return;
-        }
-        if mime.eq_ignore_ascii_case("application/x-bittorrent")
-            || filename.to_ascii_lowercase().ends_with(".torrent")
-            || url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".torrent")
-        {
-            self.start_torrent_url(url);
-            return;
+    pub fn on_download_requested(&mut self, url: String, filename: String, mime: String, now_ms: u64, blob_token: u64) {
+        if blob_token == 0 {
+            if url.starts_with("magnet:") {
+                self.start_magnet_torrent(url);
+                return;
+            }
+            if is_hls_playlist_url(&url) || mime.eq_ignore_ascii_case("application/vnd.apple.mpegurl")
+                || mime.eq_ignore_ascii_case("application/x-mpegurl")
+            {
+                let title = if filename.trim().is_empty() {
+                    crate::url::filename_from_url(&url)
+                } else {
+                    filename
+                };
+                self.open_embedded_player(title, url.clone(), url, 0, false);
+                return;
+            }
+            if mime.eq_ignore_ascii_case("application/x-bittorrent")
+                || filename.to_ascii_lowercase().ends_with(".torrent")
+                || url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".torrent")
+            {
+                self.start_torrent_url(url);
+                return;
+            }
         }
         let id = self.store.alloc_id();
         let clean_name = if filename.trim().is_empty() {
@@ -1608,7 +1623,7 @@ impl BrowserState {
             error: None,
         });
         self.cmds.push(AppCmd::SaveStore);
-        self.cmds.push(AppCmd::StartDownload { id, url, filename: clean_name.clone(), mime });
+        self.cmds.push(AppCmd::StartDownload { id, url, filename: clean_name.clone(), mime, blob_token });
         self.toast(format!("Downloading {clean_name}"));
     }
 
@@ -1624,11 +1639,15 @@ impl BrowserState {
             if status == DownloadStatus::Done {
                 let name = d.filename.clone();
                 self.toast(format!("Saved {name}"));
-                self.cmds.push(AppCmd::SaveStore);
             } else if status == DownloadStatus::Failed {
                 self.toast("Download failed");
+            }
+            if status != DownloadStatus::Active {
                 self.cmds.push(AppCmd::SaveStore);
             }
+        }
+        if status != DownloadStatus::Active {
+            self.cmds.push(AppCmd::ForgetManagedDownload(id));
         }
     }
 
@@ -2377,6 +2396,7 @@ impl BrowserState {
                 if x >= w - 48.0 * d {
                     self.store.delete_download(item.id);
                     self.cmds.push(AppCmd::SaveStore);
+                    self.cmds.push(AppCmd::ForgetManagedDownload(item.id));
                     self.toast("Removed from list");
                 } else if item.status == DownloadStatus::Done && !item.path.is_empty() {
                     if is_video_file(&item.path) || is_video_file(&item.mime) {
@@ -2746,7 +2766,7 @@ impl BrowserState {
                         self.sync_webview_layout();
                         let fname = crate::url::filename_from_url(&url);
                         let mime = if is_image { "image/*" } else { "application/octet-stream" };
-                        self.on_download_requested(url, fname, mime.into(), now_ms);
+                        self.on_download_requested(url, fname, mime.into(), now_ms, 0);
                     }
                     4 => {
                         self.sync_webview_layout();
@@ -3043,6 +3063,28 @@ mod tests {
         assert_eq!(st.torrents.len(), 1);
         assert_eq!(st.torrents[0].name, "Ubuntu ISO");
         assert_eq!(st.torrents[0].peers, 7);
+    }
+
+    #[test]
+    fn same_document_navigation_updates_address_and_back_forward_state() {
+        let mut st = BrowserState::new(BrowserStore::default());
+        st.bootstrap_initial_tabs(Some("https://example.com/".into()));
+        let tab_id = st.active().unwrap().id;
+        st.on_page_progress(tab_id, 100);
+
+        st.on_history_updated(tab_id, "https://example.com/#details".into(), true, false);
+        let tab = st.active().unwrap();
+        assert_eq!(tab.url, "https://example.com/#details");
+        assert!(tab.can_back);
+        assert!(!tab.can_forward);
+        assert!(!tab.loading);
+        assert_eq!(st.store.saved_tabs[0].url, "https://example.com/#details");
+
+        st.on_history_updated(tab_id, "https://example.com/".into(), false, true);
+        let tab = st.active().unwrap();
+        assert_eq!(tab.url, "https://example.com/");
+        assert!(!tab.can_back);
+        assert!(tab.can_forward);
     }
 
     #[test]

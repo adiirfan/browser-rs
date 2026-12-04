@@ -70,6 +70,7 @@ enum Msg {
     FindTextChanged(String),
     FindResults { active: i32, total: i32 },
     PageStarted { tab_id: u64, url: String },
+    HistoryUpdated { tab_id: u64, url: String, can_back: bool, can_forward: bool },
     PageProgress { tab_id: u64, progress: i32 },
     PageTitle { tab_id: u64, title: String },
     PageFinished {
@@ -82,7 +83,7 @@ enum Msg {
     },
     TabThumb { tab_id: u64, rgba: Vec<u8> },
     LongPressLink { url: String, is_image: bool },
-    DownloadRequested { url: String, filename: String, mime: String },
+    DownloadRequested { url: String, filename: String, mime: String, blob_token: u64 },
     DownloadProgress {
         id: u64,
         done: u64,
@@ -352,6 +353,10 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     state.on_page_started(tab_id, url);
                     dirty = true;
                 }
+                Msg::HistoryUpdated { tab_id, url, can_back, can_forward } => {
+                    state.on_history_updated(tab_id, url, can_back, can_forward);
+                    dirty = true;
+                }
                 Msg::PageProgress { tab_id, progress } => {
                     state.on_page_progress(tab_id, progress);
                     dirty = true;
@@ -384,8 +389,8 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         dirty = true;
                     }
                 }
-                Msg::DownloadRequested { url, filename, mime } => {
-                    state.on_download_requested(url, filename, mime, now_ms());
+                Msg::DownloadRequested { url, filename, mime, blob_token } => {
+                    state.on_download_requested(url, filename, mime, now_ms(), blob_token);
                     dirty = true;
                 }
                 Msg::DownloadProgress { id, done, total, path, status, error } => {
@@ -841,21 +846,25 @@ fn dispatch_cmd(vm: &JavaVM, act: &Global<JObject<'static>>, cmd: AppCmd) {
                     &[JValue::Object(&jq), JValue::Object(&ju)],
                 )?;
             }
-            AppCmd::StartDownload { id, url, filename, mime } => {
+            AppCmd::StartDownload { id, url, filename, mime, blob_token } => {
                 let ju = env.new_string(&url)?;
                 let jf = env.new_string(&filename)?;
                 let jm = env.new_string(&mime)?;
                 env.call_method(
                     obj,
                     jni_str!("onStartDownload"),
-                    jni_sig!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+                    jni_sig!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V"),
                     &[
                         JValue::Long(id as i64),
                         JValue::Object(&ju),
                         JValue::Object(&jf),
                         JValue::Object(&jm),
+                        JValue::Long(blob_token as i64),
                     ],
                 )?;
+            }
+            AppCmd::ForgetManagedDownload(id) => {
+                env.call_method(obj, jni_str!("onForgetManagedDownload"), jni_sig!("(J)V"), &[JValue::Long(id as i64)])?;
             }
             AppCmd::OpenDownload { path, mime } => {
                 let jp = env.new_string(&path)?;
@@ -1218,6 +1227,26 @@ pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativePageStarted
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeHistoryUpdated(
+    mut env: EnvUnowned<'_>,
+    _cls: JClass<'_>,
+    tab_id: jlong,
+    url: JString<'_>,
+    can_back: jboolean,
+    can_forward: jboolean,
+) {
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        send(Msg::HistoryUpdated {
+            tab_id: tab_id as u64,
+            url: jstr(env, &url),
+            can_back,
+            can_forward,
+        });
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativePageProgress(
     _env: EnvUnowned<'_>,
     _cls: JClass<'_>,
@@ -1317,12 +1346,14 @@ pub extern "system" fn Java_dev_jellyholo_browser_MainActivity_nativeDownloadReq
     url: JString<'_>,
     filename: JString<'_>,
     mime: JString<'_>,
+    blob_token: jlong,
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
         send(Msg::DownloadRequested {
             url: jstr(env, &url),
             filename: jstr(env, &filename),
             mime: jstr(env, &mime),
+            blob_token: blob_token as u64,
         });
         Ok(())
     });

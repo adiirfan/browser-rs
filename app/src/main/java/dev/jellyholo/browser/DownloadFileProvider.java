@@ -1,6 +1,7 @@
 package dev.jellyholo.browser;
 
 import android.content.ContentProvider;
+import android.content.Context;
 import android.content.ContentValues;
 import android.database.Cursor;
 import android.database.MatrixCursor;
@@ -17,11 +18,12 @@ import java.io.FileNotFoundException;
 public class DownloadFileProvider extends ContentProvider {
     @Override public boolean onCreate() { return true; }
 
-    public static Uri uriForFile(String authority, File file) {
+    public static Uri uriForFile(Context context, File file) {
+        boolean inAppDownloads = file.getParentFile().equals(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS));
         return new Uri.Builder()
                 .scheme("content")
-                .authority(authority)
-                .appendPath("dl")
+                .authority(context.getPackageName() + ".downloads")
+                .appendPath(inAppDownloads ? "app-dl" : "dl")
                 .appendPath(file.getName())
                 .build();
     }
@@ -31,7 +33,10 @@ public class DownloadFileProvider extends ContentProvider {
         if (name == null || name.contains("/") || name.contains("..")) {
             throw new FileNotFoundException("Invalid name");
         }
-        File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        File dir = "app-dl".equals(uri.getPathSegments().get(0))
+                ? getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                : Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        if (dir == null) throw new FileNotFoundException("Download storage is unavailable");
         File f = new File(dir, name);
         if (!f.exists() || !f.isFile()) {
             throw new FileNotFoundException("Not found: " + name);
