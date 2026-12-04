@@ -62,6 +62,7 @@ import org.mozilla.geckoview.WebResponse;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
@@ -141,6 +142,9 @@ public class MainActivity extends Activity {
         }
     }
 
+    private ManagedDownloads managedDownloads;
+    private final ConcurrentHashMap<Long, WebResponse> blobResponses = new ConcurrentHashMap<>();
+    private long nextBlobToken = 1;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService netPool = Executors.newFixedThreadPool(4);
     private final Map<Long, TabSession> tabSessions = new HashMap<>();
@@ -246,7 +250,7 @@ public class MainActivity extends Activity {
         //    Early-Chrome menus, dialogs, and toasts float smoothly over the live webpage!
         webContainer = new FrameLayout(this);
         webContainer.setBackgroundColor(Color.parseColor("#0C0C0C"));
-        webContainer.setVisibility(View.GONE);
+        webContainer.setVisibility(View.INVISIBLE);
         root.addView(webContainer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -393,6 +397,7 @@ public class MainActivity extends Activity {
         });
 
         String initialUrl = extractIntentUrl(getIntent());
+        managedDownloads = new ManagedDownloads(this, main, MainActivity::nativeDownloadProgress);
         nativeInit(this, getFilesDir().getAbsolutePath(), density, initialUrl);
     }
 
@@ -721,6 +726,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        managedDownloads.start();
         TabSession active = tabSessions.get(activeTabId);
         if (active != null && (embeddedPlayer == null || !embeddedPlayer.isActive())) {
             active.session.setActive(true);
@@ -730,6 +736,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        managedDownloads.stop();
         nativeAppBackground();
     }
 
@@ -759,6 +766,8 @@ public class MainActivity extends Activity {
         tabSessions.clear();
         pendingPopups.clear();
         netPool.shutdownNow();
+        blobResponses.values().forEach(MainActivity::closeDownloadResponse);
+        blobResponses.clear();
         super.onDestroy();
     }
 
@@ -818,7 +827,7 @@ public class MainActivity extends Activity {
             lp.topMargin = wvTopPx;
             lp.bottomMargin = wvBottomPx;
             webContainer.setLayoutParams(lp);
-            webContainer.setVisibility(wvVisible ? View.VISIBLE : View.GONE);
+            webContainer.setVisibility(wvVisible ? View.VISIBLE : View.INVISIBLE);
         }
     }
 
@@ -936,11 +945,12 @@ public class MainActivity extends Activity {
                 if (geckoRuntime != null) {
                     geckoRuntime.getWebExtensionController().setTabActive(cur, false);
                 }
-                geckoView.releaseSession();
             }
+            // GeckoView hands off its display and input when attaching the new session.
             geckoView.setSession(ts.session);
         }
         ts.session.setActive(true);
+        geckoView.postInvalidateOnAnimation();
         if (geckoRuntime != null) {
             geckoRuntime.getWebExtensionController().setTabActive(ts.session, true);
         }
@@ -1270,51 +1280,77 @@ public class MainActivity extends Activity {
         });
     }
 
-    public void onStartDownload(long id, String urlStr, String filename, String mime) {
-        netPool.execute(() -> {
-            HttpURLConnection conn = null;
-            try {
-                URL url = new URL(urlStr);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(30000);
-                conn.setInstanceFollowRedirects(true);
-                conn.setRequestProperty("User-Agent", GeckoSession.getDefaultUserAgent());
-                conn.connect();
-                int code = conn.getResponseCode();
-                if (code >= 400) {
-                    nativeDownloadProgress(id, 0, 0, "", 2, "HTTP " + code);
-                    return;
+    public void onStartDownload(long id, String urlStr, String filename, String mime, long blobToken) {
+        main.post(() -> {
+            if (blobToken != 0) {
+                if (!netPool.isShutdown()) {
+                    netPool.execute(() -> saveBlobDownload(id, filename, blobResponses.remove(blobToken)));
                 }
-                long total = conn.getContentLengthLong();
-                if (total < 0) total = 0;
-                File dlDir = resolveTorrentDownloadDir();
-                File dst = uniqueFile(dlDir, filename);
+                return;
+            }
+            managedDownloads.enqueue(id, Uri.parse(urlStr), filename, mime,
+                    GeckoSession.getDefaultUserAgent(), null);
+        });
+    }
 
-                long done = 0;
+    private void saveBlobDownload(long id, String filename, WebResponse response) {
+        if (response == null || response.body == null) {
+            nativeDownloadProgress(id, 0, 0, "", 2, "The page no longer provides this file. Open it again to retry.");
+            return;
+        }
+        File destination = null;
+        long done = 0;
+        long total = 0;
+        try (InputStream body = response.body) {
+            if (response.statusCode >= 400) throw new IOException("HTTP " + response.statusCode);
+            String contentLength = headerIgnoreCase(response.headers, "content-length");
+            try {
+                total = Math.max(0, Long.parseLong(contentLength.trim()));
+            } catch (NumberFormatException ignored) {}
+            File directory = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (directory == null) throw new IOException("Download storage is unavailable");
+            String safe = ManagedDownloads.safeFilename(filename);
+            File candidate = new File(directory, safe);
+            int dot = safe.lastIndexOf('.');
+            String stem = dot > 0 ? safe.substring(0, dot) : safe;
+            String extension = dot > 0 ? safe.substring(dot) : "";
+            for (int suffix = 1; !candidate.createNewFile(); suffix++) {
+                candidate = new File(directory, stem + " (" + suffix + ")" + extension);
+            }
+            destination = candidate;
+            try (FileOutputStream output = new FileOutputStream(destination)) {
+                byte[] buffer = new byte[64 * 1024];
                 long lastReport = 0;
-                try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(dst)) {
-                    byte[] buf = new byte[16384];
-                    int r;
-                    while ((r = in.read(buf)) != -1) {
-                        out.write(buf, 0, r);
-                        done += r;
-                        long now = System.currentTimeMillis();
-                        if (now - lastReport > 180) {
-                            lastReport = now;
-                            nativeDownloadProgress(id, done, total, dst.getAbsolutePath(), 0, "");
-                        }
+                for (int count; (count = body.read(buffer)) != -1;) {
+                    output.write(buffer, 0, count);
+                    done += count;
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (now - lastReport >= 200) {
+                        nativeDownloadProgress(id, done, total, "", 0, "");
+                        lastReport = now;
                     }
                 }
-                MediaScannerConnection.scanFile(this, new String[]{dst.getAbsolutePath()},
-                        mime != null && !mime.isEmpty() ? new String[]{mime} : null, null);
-                nativeDownloadProgress(id, done, Math.max(done, total), dst.getAbsolutePath(), 1, "");
-            } catch (Throwable t) {
-                nativeDownloadProgress(id, 0, 0, "", 2, t.getMessage() != null ? t.getMessage() : "Error");
-            } finally {
-                if (conn != null) conn.disconnect();
             }
-        });
+            if (total > 0 && done != total) throw new IOException("The download ended before the file was complete");
+        } catch (IOException | RuntimeException e) {
+            if (destination != null && !destination.delete()) Log.w(TAG, "Could not remove incomplete blob download");
+            nativeDownloadProgress(id, done, total, "", 2, nonNull(e.getMessage()));
+            return;
+        }
+        nativeDownloadProgress(id, done, done, destination.getAbsolutePath(), 1, "");
+    }
+
+    private static void closeDownloadResponse(WebResponse response) {
+        if (response.body == null) return;
+        try {
+            response.body.close();
+        } catch (IOException e) {
+            Log.w(TAG, "Could not close download response", e);
+        }
+    }
+
+    public void onForgetManagedDownload(long id) {
+        main.post(() -> managedDownloads.forget(id));
     }
 
     public void onOpenDownload(String path, String mime) {
@@ -1325,7 +1361,7 @@ public class MainActivity extends Activity {
                     nativeToast("File not found");
                     return;
                 }
-                Uri uri = DownloadFileProvider.uriForFile(getPackageName() + ".downloads", f);
+                Uri uri = DownloadFileProvider.uriForFile(this, f);
                 Intent i = new Intent(Intent.ACTION_VIEW);
                 i.setDataAndType(uri, (mime != null && !mime.isEmpty() && !mime.equals("*/*")) ? mime : "*/*");
                 i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -1956,10 +1992,14 @@ public class MainActivity extends Activity {
                 if (mime.contains(";")) mime = mime.substring(0, mime.indexOf(';')).trim();
                 String disp = headerIgnoreCase(response.headers, "content-disposition");
                 String name = guessFileName(response.uri, disp, mime);
-                if (response.body != null) {
-                    try { response.body.close(); } catch (Throwable ignored) {}
+                long blobToken = 0;
+                if (response.uri.startsWith("blob:")) {
+                    blobToken = nextBlobToken++;
+                    blobResponses.put(blobToken, response);
+                } else {
+                    closeDownloadResponse(response);
                 }
-                nativeDownloadRequested(response.uri, name, mime);
+                nativeDownloadRequested(response.uri, name, mime, blobToken);
             }
 
             @Override
@@ -2159,20 +2199,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static File uniqueFile(File dir, String name) {
-        String safe = (name == null || name.trim().isEmpty()) ? "download.bin" : name.replaceAll("[/\\\\:*?\"<>|]", "_");
-        File f = new File(dir, safe);
-        if (!f.exists()) return f;
-        int dot = safe.lastIndexOf('.');
-        String stem = dot > 0 ? safe.substring(0, dot) : safe;
-        String ext = dot > 0 ? safe.substring(dot) : "";
-        for (int i = 1; i < 999; i++) {
-            File cand = new File(dir, stem + " (" + i + ")" + ext);
-            if (!cand.exists()) return cand;
-        }
-        return new File(dir, stem + "_" + System.currentTimeMillis() + ext);
-    }
-
     private static String nonNull(String s) { return s != null ? s : ""; }
 
     private void showKeyboard(View v) {
@@ -2211,7 +2237,7 @@ public class MainActivity extends Activity {
             String validFrom, String validUntil);
     private static native void nativeTabThumb(long tabId, byte[] rgba);
     private static native void nativeLongPressLink(String url, boolean isImage);
-    private static native void nativeDownloadRequested(String url, String filename, String mime);
+    private static native void nativeDownloadRequested(String url, String filename, String mime, long blobToken);
     private static native void nativeDownloadProgress(long id, long done, long total, String path, int statusCode, String error);
     private static native void nativePickerSelection(String label);
     private static native void nativePickerCommitted(String selector);
