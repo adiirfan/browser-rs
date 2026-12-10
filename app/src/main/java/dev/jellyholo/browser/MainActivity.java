@@ -1,5 +1,6 @@
 package dev.jellyholo.browser;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.ActivityNotFoundException;
@@ -44,7 +45,9 @@ import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -76,9 +79,11 @@ import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -102,6 +107,8 @@ public class MainActivity extends Activity {
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     private static final int REQ_FILE_CHOOSER = 201;
+    private static final int REQ_GEO_PERMISSION = 202;
+    private static final int REQ_WEB_PERMISSION = 203;
     private static final Pattern SHARED_WEB_LINK =
             Pattern.compile("https?://[^\\s<>\"\\p{Cntrl}]+", Pattern.CASE_INSENSITIVE);
 
@@ -171,6 +178,13 @@ public class MainActivity extends Activity {
     private String cachedVideoJs = null;
     private String cachedMediaSessionJs = null;
     private ValueCallback<Uri[]> fileUploadCallback = null;
+    private String pendingGeoOrigin = null;
+    private GeolocationPermissions.Callback pendingGeoCallback = null;
+    private boolean pendingGeoRetain = false;
+    private Dialog activeGeoDialog = null;
+    private PermissionRequest pendingWebPermissionRequest = null;
+    private String[] pendingWebPermissionResources = null;
+    private Dialog activeWebPermissionDialog = null;
     private View customFullscreenView = null;
     private WebChromeClient.CustomViewCallback customFullscreenCallback = null;
 
@@ -515,6 +529,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         torrentPolling = false;
+        cancelPendingGeoPermission();
+        cancelPendingWebPermission();
         if (embeddedPlayer != null) embeddedPlayer.release();
         if (mediaSession != null) mediaSession.release();
         if (torrentStarted) {
@@ -555,6 +571,44 @@ public class MainActivity extends Activity {
             Uri[] result = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
             fileUploadCallback.onReceiveValue(result);
             fileUploadCallback = null;
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_GEO_PERMISSION) {
+            GeolocationPermissions.Callback cb = pendingGeoCallback;
+            String origin = pendingGeoOrigin;
+            boolean retain = pendingGeoRetain;
+            pendingGeoOrigin = null;
+            pendingGeoCallback = null;
+            pendingGeoRetain = false;
+            if (cb != null) {
+                boolean granted = hasLocationPermission();
+                cb.invoke(origin, granted, granted && retain);
+            }
+        } else if (requestCode == REQ_WEB_PERMISSION) {
+            PermissionRequest req = pendingWebPermissionRequest;
+            String[] resources = pendingWebPermissionResources;
+            pendingWebPermissionRequest = null;
+            pendingWebPermissionResources = null;
+            if (req != null && resources != null) {
+                List<String> grantedResources = new ArrayList<>();
+                for (String res : resources) {
+                    String androidPerm = requiredAndroidPermissionForResource(res);
+                    if (androidPerm == null || checkSelfPermission(androidPerm) == PackageManager.PERMISSION_GRANTED) {
+                        grantedResources.add(res);
+                    }
+                }
+                if (!grantedResources.isEmpty()) {
+                    req.grant(grantedResources.toArray(new String[0]));
+                } else {
+                    req.deny();
+                }
+            } else if (req != null) {
+                req.deny();
+            }
         }
     }
 
@@ -1151,6 +1205,7 @@ public class MainActivity extends Activity {
                 CookieManager cm = CookieManager.getInstance();
                 cm.removeAllCookies(null);
                 cm.flush();
+                GeolocationPermissions.getInstance().clearAll();
                 wipeIncognitoProfile();
             }
         });
@@ -1259,6 +1314,172 @@ public class MainActivity extends Activity {
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
         return tv;
+    }
+
+    private boolean hasLocationPermission() {
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void cancelPendingGeoPermission() {
+        GeolocationPermissions.Callback cb = pendingGeoCallback;
+        String origin = pendingGeoOrigin;
+        pendingGeoOrigin = null;
+        pendingGeoCallback = null;
+        pendingGeoRetain = false;
+        Dialog dlg = activeGeoDialog;
+        activeGeoDialog = null;
+        if (dlg != null && dlg.isShowing()) {
+            dlg.dismiss();
+        }
+        if (cb != null) {
+            try {
+                cb.invoke(origin, false, false);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void cancelPendingWebPermission() {
+        PermissionRequest req = pendingWebPermissionRequest;
+        pendingWebPermissionRequest = null;
+        pendingWebPermissionResources = null;
+        Dialog dlg = activeWebPermissionDialog;
+        activeWebPermissionDialog = null;
+        if (dlg != null && dlg.isShowing()) {
+            dlg.dismiss();
+        }
+        if (req != null) {
+            try {
+                req.deny();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static boolean isSupportedWebPermissionResource(String res) {
+        return PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+                || PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                || PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID.equals(res)
+                || PermissionRequest.RESOURCE_MIDI_SYSEX.equals(res);
+    }
+
+    private static String requiredAndroidPermissionForResource(String res) {
+        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+            return Manifest.permission.CAMERA;
+        }
+        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+            return Manifest.permission.RECORD_AUDIO;
+        }
+        return null;
+    }
+
+    private static String describeWebPermissionResources(List<String> resources) {
+        List<String> labels = new ArrayList<>();
+        for (String res : resources) {
+            String label;
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                label = "Camera";
+            } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                label = "Microphone";
+            } else if (PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID.equals(res)) {
+                label = "Protected media playback";
+            } else if (PermissionRequest.RESOURCE_MIDI_SYSEX.equals(res)) {
+                label = "MIDI devices";
+            } else {
+                continue;
+            }
+            if (!labels.contains(label)) {
+                labels.add(label);
+            }
+        }
+        return String.join(", ", labels);
+    }
+
+    private static String formatPermissionOrigin(String rawOrigin) {
+        if (rawOrigin == null || rawOrigin.trim().isEmpty()) {
+            return "This site";
+        }
+        try {
+            Uri uri = Uri.parse(rawOrigin);
+            String host = uri.getHost();
+            if (host != null && !host.isEmpty()) {
+                return host;
+            }
+        } catch (Throwable ignored) {}
+        return rawOrigin;
+    }
+
+    private Dialog showPermissionDialog(String title, String message, Runnable onAllow, Runnable onDeny) {
+        float d = getResources().getDisplayMetrics().density;
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#161616"));
+        bg.setCornerRadius(4 * d);
+        bg.setStroke((int) Math.max(1, 1.5f * d), Color.parseColor("#33B5E5"));
+        box.setBackground(bg);
+        box.setMinimumWidth((int) (300 * d));
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText(title);
+        tvTitle.setTextColor(Color.parseColor("#33B5E5"));
+        tvTitle.setTextSize(17f);
+        tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tvTitle.setPadding((int) (18 * d), (int) (14 * d), (int) (18 * d), (int) (12 * d));
+        box.addView(tvTitle);
+
+        View div = new View(this);
+        div.setBackgroundColor(Color.parseColor("#33B5E5"));
+        box.addView(div, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) (2 * d)));
+
+        TextView tvMsg = new TextView(this);
+        tvMsg.setText(message);
+        tvMsg.setTextColor(Color.parseColor("#F2F2F2"));
+        tvMsg.setTextSize(14.5f);
+        tvMsg.setPadding((int) (18 * d), (int) (16 * d), (int) (18 * d), (int) (16 * d));
+        box.addView(tvMsg);
+
+        View bdiv = new View(this);
+        bdiv.setBackgroundColor(Color.parseColor("#2A2A2A"));
+        box.addView(bdiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) Math.max(1, d)));
+
+        final boolean[] decided = { false };
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView bBlock = makeHoloDialogButton(d, "BLOCK", "#BDBDBD");
+        TextView bAllow = makeHoloDialogButton(d, "ALLOW", "#33B5E5");
+        bBlock.setOnClickListener(v -> {
+            if (decided[0]) return;
+            decided[0] = true;
+            dlg.dismiss();
+            onDeny.run();
+        });
+        bAllow.setOnClickListener(v -> {
+            if (decided[0]) return;
+            decided[0] = true;
+            dlg.dismiss();
+            onAllow.run();
+        });
+        dlg.setOnDismissListener(dialog -> {
+            if (!decided[0]) {
+                decided[0] = true;
+                onDeny.run();
+            }
+        });
+        btns.addView(bBlock, new LinearLayout.LayoutParams(0, (int) (46 * d), 1f));
+        View vdiv = new View(this);
+        vdiv.setBackgroundColor(Color.parseColor("#2A2A2A"));
+        btns.addView(vdiv, new LinearLayout.LayoutParams((int) Math.max(1, d), (int) (46 * d)));
+        btns.addView(bAllow, new LinearLayout.LayoutParams(0, (int) (46 * d), 1f));
+        box.addView(btns);
+
+        dlg.setContentView(box);
+        dlg.show();
+        return dlg;
     }
 
     public void onExitApp() {
@@ -1611,6 +1832,7 @@ public class MainActivity extends Activity {
         ws.setMediaPlaybackRequiresUserGesture(false);
         ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         ws.setSupportMultipleWindows(true);
+        ws.setGeolocationEnabled(true);
         if (incognito) {
             ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
             ws.setSaveFormData(false);
@@ -1963,6 +2185,137 @@ public class MainActivity extends Activity {
             @Override
             public void onHideCustomView() {
                 cleanupFullscreenView(true);
+            }
+
+            @Override
+            public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+                if (callback == null) return;
+                main.post(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        callback.invoke(origin, false, false);
+                        return;
+                    }
+                    cancelPendingGeoPermission();
+                    final boolean retain = !incognito;
+                    pendingGeoOrigin = origin;
+                    pendingGeoCallback = callback;
+                    pendingGeoRetain = retain;
+                    String displayOrigin = formatPermissionOrigin(origin);
+                    activeGeoDialog = showPermissionDialog(
+                            "Location Permission",
+                            displayOrigin + " wants to access your location.",
+                            () -> {
+                                activeGeoDialog = null;
+                                if (pendingGeoCallback != callback) return;
+                                if (hasLocationPermission()) {
+                                    pendingGeoOrigin = null;
+                                    pendingGeoCallback = null;
+                                    pendingGeoRetain = false;
+                                    callback.invoke(origin, true, retain);
+                                } else {
+                                    requestPermissions(
+                                            new String[] {
+                                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                                    Manifest.permission.ACCESS_COARSE_LOCATION
+                                            },
+                                            REQ_GEO_PERMISSION
+                                    );
+                                }
+                            },
+                            () -> {
+                                activeGeoDialog = null;
+                                if (pendingGeoCallback == callback) {
+                                    pendingGeoOrigin = null;
+                                    pendingGeoCallback = null;
+                                    pendingGeoRetain = false;
+                                    callback.invoke(origin, false, false);
+                                }
+                            }
+                    );
+                });
+            }
+
+            @Override
+            public void onGeolocationPermissionsHidePrompt() {
+                main.post(MainActivity.this::cancelPendingGeoPermission);
+            }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                if (request == null) return;
+                main.post(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        request.deny();
+                        return;
+                    }
+                    String[] requested = request.getResources();
+                    List<String> supported = new ArrayList<>();
+                    if (requested != null) {
+                        for (String res : requested) {
+                            if (isSupportedWebPermissionResource(res) && !supported.contains(res)) {
+                                supported.add(res);
+                            }
+                        }
+                    }
+                    if (supported.isEmpty()) {
+                        request.deny();
+                        return;
+                    }
+                    cancelPendingWebPermission();
+                    final String[] supportedResources = supported.toArray(new String[0]);
+                    pendingWebPermissionRequest = request;
+                    pendingWebPermissionResources = supportedResources;
+                    String originStr = request.getOrigin() != null ? request.getOrigin().toString() : null;
+                    String displayOrigin = formatPermissionOrigin(originStr);
+                    String caps = describeWebPermissionResources(supported);
+                    activeWebPermissionDialog = showPermissionDialog(
+                            "Site Permission",
+                            displayOrigin + " wants to access: " + caps + ".",
+                            () -> {
+                                activeWebPermissionDialog = null;
+                                if (pendingWebPermissionRequest != request) return;
+                                List<String> missing = new ArrayList<>();
+                                for (String res : supportedResources) {
+                                    String androidPerm = requiredAndroidPermissionForResource(res);
+                                    if (androidPerm != null
+                                            && checkSelfPermission(androidPerm) != PackageManager.PERMISSION_GRANTED
+                                            && !missing.contains(androidPerm)) {
+                                        missing.add(androidPerm);
+                                    }
+                                }
+                                if (missing.isEmpty()) {
+                                    pendingWebPermissionRequest = null;
+                                    pendingWebPermissionResources = null;
+                                    request.grant(supportedResources);
+                                } else {
+                                    requestPermissions(missing.toArray(new String[0]), REQ_WEB_PERMISSION);
+                                }
+                            },
+                            () -> {
+                                activeWebPermissionDialog = null;
+                                if (pendingWebPermissionRequest == request) {
+                                    pendingWebPermissionRequest = null;
+                                    pendingWebPermissionResources = null;
+                                    request.deny();
+                                }
+                            }
+                    );
+                });
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                main.post(() -> {
+                    if (request != null && request == pendingWebPermissionRequest) {
+                        pendingWebPermissionRequest = null;
+                        pendingWebPermissionResources = null;
+                        Dialog dlg = activeWebPermissionDialog;
+                        activeWebPermissionDialog = null;
+                        if (dlg != null && dlg.isShowing()) {
+                            dlg.dismiss();
+                        }
+                    }
+                });
             }
         });
     }
