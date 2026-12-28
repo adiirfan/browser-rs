@@ -16,6 +16,10 @@ exclude = [
 version = "2.0.0"
 edition = "2024"
 
+# 0.7.0 does not compile for iOS; the copy changes only which bind call iOS uses (src/bind_device.rs)
+[patch.crates-io]
+librqbit-dualstack-sockets = { path = "torrent/vendor/librqbit-dualstack-sockets" }
+
 [profile.release]
 opt-level = "s"
 lto = "thin"

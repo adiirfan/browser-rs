@@ -25,6 +25,7 @@ use serde::Serialize;
 #[cfg(target_os = "android")]
 mod jni;
 mod safe_names;
+pub mod service;
 
 pub use safe_names::safe_name;
 use librqbit::storage::StorageFactoryExt;

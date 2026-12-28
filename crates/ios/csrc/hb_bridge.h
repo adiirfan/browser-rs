@@ -60,6 +60,10 @@ void hb_host_player_set_brightness(float v);
 void hb_host_player_set_volume(float v);
 void hb_host_player_toggle_rotate(void);
 void hb_host_exit_web_fullscreen(uint64_t tab_id);
+const char *hb_host_downloads_dir(void);
+void hb_host_set_keep_awake(bool on);
+void hb_host_background_done(void);
+void hb_host_page_context(uint64_t token, const char *page_url);
 
 // ---- ObjC -> Rust callbacks ----
 void hb_rs_init(const char *data_dir, const char *fonts_dir, const char *bundle_dir, float density, float width, float height, float top_ins, float bot_ins);
@@ -68,6 +72,9 @@ bool hb_rs_render_frame(void);
 void hb_rs_touch(int32_t kind, float x, float y);
 void hb_rs_back(void);
 void hb_rs_background(void);
+void hb_rs_foreground(void);
+void hb_rs_page_context(uint64_t token, const char *json);
+void hb_rs_open_torrent_file(const char *path);
 void hb_rs_open_url(const char *url);
 void hb_rs_url_text_changed(const char *text);
 void hb_rs_url_submitted(const char *text);

@@ -16,6 +16,9 @@ fn main() {
         .flag("-Wno-deprecated-declarations")
         .compile("hb_ios_host");
 
+    // Lets the parts of the video downloader find each other; it is loaded later, by hand
+    println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/Frameworks");
+
     for fw in [
         "UIKit",
         "Foundation",

@@ -827,7 +827,7 @@ impl BrowserState {
                 .filter(|d| d.status == DownloadStatus::Done && !d.path.is_empty() && (is_video_file(&d.path) || is_video_file(&d.mime)))
                 .map(|d| PlaylistVideo {
                     title: d.filename.clone(),
-                    source_url: if d.path.starts_with("file://") { d.path.clone() } else { format!("file://{}", d.path) },
+                    source_url: local_video_url(&d.path),
                     page_url: d.url.clone(),
                 })
                 .collect();
@@ -1248,6 +1248,8 @@ impl BrowserState {
         );
         self.close_url_edit();
         self.end_element_picker();
+        // The old page's video must not be offered on the new one
+        self.active_video = None;
         if let Some(tab) = self.active_mut() {
             let id = tab.id;
             let was_loaded = tab.loaded;
@@ -2449,11 +2451,7 @@ impl BrowserState {
                                 if dl.id == item.id {
                                     start_idx = queue.len();
                                 }
-                                let furl = if dl.path.starts_with("file://") {
-                                    dl.path.clone()
-                                } else {
-                                    format!("file://{}", dl.path)
-                                };
+                                let furl = local_video_url(&dl.path);
                                 queue.push(PlaylistVideo {
                                     title: dl.filename.clone(),
                                     source_url: furl,
@@ -2976,6 +2974,11 @@ impl BrowserState {
     }
 }
 
+/// "dl://name" is a file in the Downloads folder; the app fills in where that is
+fn local_video_url(path: &str) -> String {
+    if path.starts_with("file://") || path.starts_with("dl://") { path.to_string() } else { format!("file://{path}") }
+}
+
 fn is_hls_playlist_url(url: &str) -> bool {
     let low = url.trim().to_ascii_lowercase();
     if !(low.starts_with("http://") || low.starts_with("https://")) {
@@ -3049,6 +3052,26 @@ fn is_known_video_watch_url(url: &str) -> bool {
     if host.ends_with("rumble.com") && rest.starts_with("/v") {
         return true;
     }
+    // "example.com" itself and "www.example.com", but not "notexample.com"
+    let on = |site: &str| host.strip_suffix(site).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
+    if on("instagram.com") {
+        return ["/reel/", "/reels/", "/p/", "/tv/"].iter().any(|p| rest.starts_with(p));
+    }
+    if on("facebook.com") {
+        return rest.starts_with("/watch") || rest.starts_with("/reel/") || rest.contains("/videos/") || rest.starts_with("/share/");
+    }
+    if on("fb.watch") || on("v.redd.it") || host == "clips.twitch.tv" {
+        return rest.len() > 1;
+    }
+    if on("reddit.com") {
+        return rest.contains("/comments/") || rest.contains("/s/");
+    }
+    if on("x.com") || on("twitter.com") {
+        return rest.contains("/status/");
+    }
+    if on("twitch.tv") {
+        return rest.contains("/clip/");
+    }
     false
 }
 
@@ -3077,6 +3100,52 @@ mod tests {
         st.close_tab(1);
         assert_eq!(st.tabs.len(), 1);
         assert!(!st.active().unwrap().incognito);
+    }
+
+    #[test]
+    fn video_download_is_offered_on_social_posts() {
+        for yes in [
+            "https://www.instagram.com/reel/Chunk8-jurw/",
+            "https://www.facebook.com/cnn/videos/10155529876156509/",
+            "https://m.facebook.com/watch/?v=1",
+            "https://fb.watch/abc/",
+            "https://www.reddit.com/r/videos/comments/6rrwyj/x/",
+            "https://x.com/i/web/status/910031516746514432",
+            "https://mobile.twitter.com/a/status/1",
+            "https://clips.twitch.tv/FaintLightGullWholeWheat",
+            "https://www.twitch.tv/xqc/clip/Abc",
+        ] {
+            assert!(is_known_video_watch_url(yes), "{yes}");
+        }
+        for no in [
+            "https://www.instagram.com/someone/",
+            "https://www.reddit.com/r/videos/",
+            "https://x.com/home",
+            "https://netflix.com/a/status/1",
+            "https://fb.watch/",
+        ] {
+            assert!(!is_known_video_watch_url(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_new_page_forgets_the_old_video() {
+        let mut st = BrowserState::new(BrowserStore::default());
+        st.bootstrap_initial_tabs(Some("https://site.example.com/clip".into()));
+        let tid = st.tabs[0].id;
+        st.on_sniffed_stream(tid, "https://cdn.example.com/master.m3u8".into());
+        assert!(st.active_tab_has_video());
+        st.navigate_active("https://other.example.com/");
+        assert!(!st.active_tab_has_video());
+        st.on_page_started(tid, "https://other.example.com/".into());
+        assert!(!st.active_tab_has_video());
+    }
+
+    #[test]
+    fn a_saved_video_opens_from_the_downloads_folder() {
+        assert_eq!(local_video_url("dl://a b.mp4"), "dl://a b.mp4");
+        assert_eq!(local_video_url("/x/a.mp4"), "file:///x/a.mp4");
+        assert_eq!(local_video_url("file:///x/a.mp4"), "file:///x/a.mp4");
     }
 
     #[test]

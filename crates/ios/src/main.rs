@@ -10,8 +10,11 @@ fn main() {
 mod draw_ui;
 
 #[cfg(target_os = "ios")]
+mod ytdlp;
+
+#[cfg(target_os = "ios")]
 mod ios_app {
-    use super::draw_ui;
+    use super::{draw_ui, ytdlp};
 
     use std::collections::{HashMap, VecDeque};
     use std::ffi::{CStr, CString};
@@ -20,17 +23,18 @@ mod ios_app {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use browser_core::store::{
         is_list_due, looks_like_filter_list, parse_list_expiry_ms, parse_list_title, BrowserStore,
         DownloadStatus,
     };
     use browser_core::suggestions::parse_opensearch_suggestions;
-    use browser_core::ui::{AppCmd, BrowserState, Screen, SslInfo, VideoFormat, VideoState};
+    use browser_core::ui::{AppCmd, BrowserState, DownloadTab, Screen, SslInfo, VideoState};
     use browser_draw::batch::Batch;
     use browser_platform::render::{Renderer, RendererConfig};
     use browser_platform::GpuCtx;
+    use jellytorrent::service::{Event as TorrentEvent, Service as TorrentService};
 
     use draw_ui::THUMB_PX;
 
@@ -124,6 +128,9 @@ mod ios_app {
         fn hb_host_player_set_volume(v: f32);
         fn hb_host_player_toggle_rotate();
         fn hb_host_exit_web_fullscreen(tab_id: u64);
+        fn hb_host_downloads_dir() -> *const c_char;
+        fn hb_host_set_keep_awake(on: bool);
+        fn hb_host_background_done();
     }
 
     struct StderrLogger;
@@ -146,6 +153,9 @@ mod ios_app {
             cb_jsons: Vec<String>,
             compiled: bool,
         },
+        TorrentStats { json: String, downloading: bool },
+        Video(ytdlp::Event),
+        Toast(String),
     }
 
     struct IosRuntime {
@@ -155,11 +165,24 @@ mod ios_app {
         batch: Batch,
         state: BrowserState,
         pending_thumbs: HashMap<String, Vec<u8>>,
-        sniffed_streams: HashMap<u64, String>,
+        /// Video links a tab's page has loaded, with the page they were seen on
+        sniffed_streams: HashMap<u64, (String, Vec<String>)>,
         dirty: bool,
     }
 
     static RUNTIME: OnceLock<Mutex<Option<IosRuntime>>> = OnceLock::new();
+    static TORRENTS: OnceLock<TorrentService> = OnceLock::new();
+    static DOWNLOADS_DIR: OnceLock<PathBuf> = OnceLock::new();
+    /// How long torrents keep going off the screen: iOS allows about 30 s in all, and stopping takes a few.
+    const TORRENT_GRACE: Duration = Duration::from_secs(15);
+
+    /// iOS gives an app some time after it leaves the screen; it ends when nothing needs it any more
+    static IN_BACKGROUND: AtomicBool = AtomicBool::new(false);
+    static TORRENTS_QUIET: AtomicBool = AtomicBool::new(false);
+    /// A locked phone stops downloads, so it stays awake while someone is watching one
+    static AWAKE_TORRENT: AtomicBool = AtomicBool::new(false);
+    static AWAKE_VIDEO: AtomicBool = AtomicBool::new(false);
+
     static BG_EVENTS: OnceLock<Mutex<VecDeque<BgEvent>>> = OnceLock::new();
 
     fn runtime_slot() -> &'static Mutex<Option<IosRuntime>> {
@@ -304,9 +327,59 @@ mod ios_app {
         });
     }
 
+    fn push_bg_event(ev: BgEvent) {
+        bg_events().lock().unwrap().push_back(ev);
+        unsafe { hb_host_request_redraw() };
+    }
+
+    fn start_torrent_service(data_dir: &Path) {
+        let downloads = PathBuf::from(cstr_to_string(unsafe { hb_host_downloads_dir() }));
+        let _ = DOWNLOADS_DIR.set(downloads.clone());
+        let cfg = jellytorrent::Config::new(downloads, data_dir.join("torrent_state"));
+        let _ = TORRENTS.set(TorrentService::new(cfg, TORRENT_GRACE, |ev| match ev {
+            TorrentEvent::Stats { json, downloading } => push_bg_event(BgEvent::TorrentStats { json, downloading }),
+            TorrentEvent::Message(m) => push_bg_event(BgEvent::Toast(m)),
+            TorrentEvent::Suspended => {
+                TORRENTS_QUIET.store(true, Ordering::Relaxed);
+                end_background_time();
+            }
+        }));
+    }
+
+    fn end_background_time() {
+        if IN_BACKGROUND.load(Ordering::Relaxed)
+            && TORRENTS_QUIET.load(Ordering::Relaxed)
+            && !ytdlp::is_downloading()
+        {
+            unsafe { hb_host_background_done() };
+        }
+    }
+
+    fn on_video_event(ev: ytdlp::Event) {
+        if matches!(ev, ytdlp::Event::Ended) {
+            end_background_time();
+        }
+        push_bg_event(BgEvent::Video(ev));
+    }
+
+    fn keep_awake(flag: &AtomicBool, on: bool) {
+        flag.store(on, Ordering::Relaxed);
+        let any = AWAKE_TORRENT.load(Ordering::Relaxed) || AWAKE_VIDEO.load(Ordering::Relaxed);
+        unsafe { hb_host_set_keep_awake(any) };
+    }
+
+    /// "dl://name" is a file in the Downloads folder, whose full path changes when iOS updates the app.
+    fn local_path(path: &str) -> String {
+        match (path.strip_prefix("dl://"), DOWNLOADS_DIR.get()) {
+            (Some(rel), Some(dir)) => dir.join(rel).to_string_lossy().into_owned(),
+            // Names may hold spaces, "#" or "%", which only work as a plain path
+            _ => path.strip_prefix("file://").unwrap_or(path).to_string(),
+        }
+    }
+
     fn flush_cmds() {
         for _ in 0..8 {
-            let (cmds, data_dir, adblock_on, block_lists, active_direct, active_title) = {
+            let (cmds, data_dir, adblock_on, block_lists, links, active_url) = {
                 let mut guard = runtime_slot().lock().unwrap();
                 let Some(rt) = guard.as_mut() else {
                     return;
@@ -326,23 +399,14 @@ mod ios_app {
                     .iter()
                     .map(|l| (l.id.clone(), l.url.clone(), l.enabled))
                     .collect();
-                let direct = rt
-                    .state
-                    .active_video
-                    .as_ref()
-                    .filter(|v| !v.src_url.is_empty())
-                    .map(|v| v.src_url.clone())
-                    .or_else(|| {
-                        rt.state
-                            .active()
-                            .and_then(|t| rt.sniffed_streams.get(&t.id).cloned())
-                    });
-                let title = rt
-                    .state
-                    .active()
-                    .map(|t| t.display_title().to_string())
-                    .unwrap_or_else(|| "Video".into());
-                (cmds, dd, ab, lists, direct, title)
+                let (tab_id, url) = rt.state.active().map(|t| (t.id, t.url.clone())).unwrap_or_default();
+                // Only links that belong to the page being shown now
+                let playing = rt.state.active_video.as_ref().filter(|v| v.page_url == url && v.src_url.starts_with("http"));
+                let mut links: Vec<String> = playing.map(|v| v.src_url.clone()).into_iter().collect();
+                if let Some((_, seen)) = rt.sniffed_streams.get(&tab_id).filter(|(page, _)| *page == url) {
+                    links.extend(seen.iter().filter(|l| !links.contains(l)).cloned().collect::<Vec<_>>());
+                }
+                (cmds, dd, ab, lists, links, url)
             };
 
             for cmd in cmds {
@@ -351,8 +415,8 @@ mod ios_app {
                     &data_dir,
                     adblock_on,
                     &block_lists,
-                    active_direct.as_deref(),
-                    &active_title,
+                    &links,
+                    &active_url,
                 );
             }
         }
@@ -363,9 +427,11 @@ mod ios_app {
         data_dir: &Path,
         adblock_on: bool,
         block_lists: &[(String, String, bool)],
-        active_direct: Option<&str>,
-        active_title: &str,
+        links: &[String],
+        active_url: &str,
     ) {
+        // A video link seen on the open page says nothing about other pages
+        let links_for = |page: &str| if page == active_url { links } else { &[] };
         match cmd {
             AppCmd::SyncWebViewLayout { visible, interactive, top_px, bottom_px } => unsafe {
                 hb_host_sync_webview_layout(visible, interactive, top_px, bottom_px);
@@ -436,11 +502,11 @@ mod ios_app {
                 unsafe { hb_host_start_download(id, cu.as_ptr(), cf.as_ptr(), cm.as_ptr(), blob_token) };
             }
             AppCmd::OpenDownload { path, mime } => {
-                let cp = to_cstring(&path);
+                let cp = to_cstring(&local_path(&path));
                 let cm = to_cstring(&mime);
                 unsafe { hb_host_open_download(cp.as_ptr(), cm.as_ptr()) };
             }
-            AppCmd::ForgetManagedDownload(_) => {}
+            AppCmd::ForgetManagedDownload(id) => ytdlp::cancel(id),
             AppCmd::ShareText(text) => {
                 let ct = to_cstring(&text);
                 unsafe { hb_host_share_text(ct.as_ptr()) };
@@ -455,8 +521,8 @@ mod ios_app {
             AppCmd::CheckForUpdates => {
                 let mut guard = runtime_slot().lock().unwrap();
                 if let Some(rt) = guard.as_mut() {
-                    rt.state.update_status = "Holo Browser iOS v2.1.8 (WebKit)".into();
-                    rt.state.toast("Holo Browser iOS v2.1.8");
+                    rt.state.update_status = "Holo Browser iOS v2.2.0 (WebKit)".into();
+                    rt.state.toast("Holo Browser iOS v2.2.0");
                     rt.dirty = true;
                 }
             }
@@ -477,71 +543,26 @@ mod ios_app {
                     );
                 }
             }
-            AppCmd::TorrentEnsureStarted
-            | AppCmd::TorrentAddMagnet(_)
-            | AppCmd::TorrentAddUrl(_)
-            | AppCmd::TorrentPause(_)
-            | AppCmd::TorrentResume(_)
-            | AppCmd::TorrentRemove { .. } => {
-                let mut guard = runtime_slot().lock().unwrap();
-                if let Some(rt) = guard.as_mut() {
-                    rt.state.toast("Torrents are not enabled in this iOS build");
-                    rt.dirty = true;
-                }
-            }
-            AppCmd::YtDlpFetchFormats(page_url) => {
-                let mut guard = runtime_slot().lock().unwrap();
-                if let Some(rt) = guard.as_mut() {
-                    if let Some(src) = active_direct {
-                        let fmts = vec![VideoFormat {
-                            label: "Direct stream (HLS / MP4)".into(),
-                            selector: src.to_string(),
-                            detail: "Sniffed from page".into(),
-                        }];
-                        rt.state.on_video_formats(page_url, active_title.to_string(), fmts, None);
-                    } else {
-                        rt.state.on_video_formats(
-                            page_url,
-                            active_title.to_string(),
-                            Vec::new(),
-                            Some("Play a video in the page first to detect a direct HLS/MP4 stream (yt-dlp subprocesses are blocked by iOS)".into()),
-                        );
-                    }
-                    rt.dirty = true;
-                }
-            }
+            AppCmd::TorrentEnsureStarted => with_torrents(|t| t.start()),
+            AppCmd::TorrentAddMagnet(source) | AppCmd::TorrentAddUrl(source) => with_torrents(|t| t.add(source)),
+            AppCmd::TorrentPause(id) => with_torrents(|t| t.pause(id)),
+            AppCmd::TorrentResume(id) => with_torrents(|t| t.resume(id)),
+            AppCmd::TorrentRemove { id, delete_files } => with_torrents(|t| t.remove(id, delete_files)),
+            AppCmd::YtDlpFetchFormats(page_url) => ytdlp::formats(&page_url, "", links_for(&page_url)),
             AppCmd::YtDlpResolveStream { page_url, title } => {
-                let mut guard = runtime_slot().lock().unwrap();
-                if let Some(rt) = guard.as_mut() {
-                    if let Some(src) = active_direct {
-                        rt.state.on_ytdlp_stream_resolved(page_url, title, src.to_string(), String::new());
-                    } else {
-                        rt.state.on_ytdlp_stream_resolved(
-                            page_url,
-                            title,
-                            String::new(),
-                            "No direct HLS/MP4 stream found yet — start playing the video first".into(),
-                        );
-                    }
-                    rt.dirty = true;
-                }
-            }
-            AppCmd::YtDlpDownload { id, format_selector, title, .. } => {
-                if format_selector.starts_with("http://") || format_selector.starts_with("https://") {
-                    let fname = format!(
-                        "{}.mp4",
-                        title.chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_').take(48).collect::<String>().trim()
-                    );
-                    let cu = to_cstring(&format_selector);
-                    let cf = to_cstring(if fname == ".mp4" { "video.mp4" } else { &fname });
-                    let cm = to_cstring("video/mp4");
-                    unsafe { hb_host_start_download(id, cu.as_ptr(), cf.as_ptr(), cm.as_ptr(), 0) };
-                } else {
+                if let Some(src) = links_for(&page_url).first() {
                     let mut guard = runtime_slot().lock().unwrap();
                     if let Some(rt) = guard.as_mut() {
-                        rt.state.toast("Direct stream URL required on iOS");
+                        rt.state.on_ytdlp_stream_resolved(page_url, title, src.to_string(), String::new());
                         rt.dirty = true;
                     }
+                } else {
+                    ytdlp::stream(&page_url, &title, &[]);
+                }
+            }
+            AppCmd::YtDlpDownload { id, page_url, format_selector, title } => {
+                if let Some(dir) = DOWNLOADS_DIR.get() {
+                    ytdlp::download(id, &page_url, &format_selector, &title, dir, links_for(&page_url));
                 }
             }
             AppCmd::VideoCmd { tab_id, cmd_json } => {
@@ -549,7 +570,7 @@ mod ios_app {
                 unsafe { hb_host_video_cmd(tab_id, cj.as_ptr()) };
             }
             AppCmd::PlayerOpen { source_url, page_url, title, start_ms } => {
-                let cs = to_cstring(&source_url);
+                let cs = to_cstring(&local_path(&source_url));
                 let cp = to_cstring(&page_url);
                 let ct = to_cstring(&title);
                 unsafe { hb_host_player_open(cs.as_ptr(), cp.as_ptr(), ct.as_ptr(), start_ms) };
@@ -570,6 +591,12 @@ mod ios_app {
                 }
             }
             AppCmd::ExitApp => {}
+        }
+    }
+
+    fn with_torrents(f: impl FnOnce(&TorrentService)) {
+        if let Some(t) = TORRENTS.get() {
+            f(t);
         }
     }
 
@@ -671,6 +698,8 @@ mod ios_app {
         let init_dnt = state.store.settings.do_not_track;
         let init_ab = state.store.settings.adblock_enabled;
 
+        start_torrent_service(&dd);
+        ytdlp::init(&bd, dd.join("ytdlp"), on_video_event);
         let rt = IosRuntime {
             data_dir: dd,
             gpu,
@@ -735,9 +764,43 @@ mod ios_app {
                         }
                         rt.state.store.save(&rt.data_dir);
                     }
+                    BgEvent::TorrentStats { json, downloading } => {
+                        rt.state.on_torrent_stats_json(&json);
+                        let watching = rt.state.screen == Screen::Downloads
+                            && rt.state.download_tab == DownloadTab::Torrents;
+                        keep_awake(&AWAKE_TORRENT, downloading && watching);
+                    }
+                    BgEvent::Video(ev) => apply_video_event(rt, ev),
+                    BgEvent::Toast(m) => rt.state.toast(m),
                 }
             }
         });
+    }
+
+    fn apply_video_event(rt: &mut IosRuntime, ev: ytdlp::Event) {
+        use ytdlp::Event;
+        match ev {
+            Event::Formats { page, title, formats, error } => rt.state.on_video_formats(page, title, formats, error),
+            Event::Stream { page, title, url, error } => rt.state.on_ytdlp_stream_resolved(page, title, url, error),
+            Event::Progress { id, done, total } => {
+                rt.state.on_download_progress(id, done, total, String::new(), DownloadStatus::Active, None);
+            }
+            Event::Done { id, size, path } => {
+                rt.state.on_download_progress(id, size, size, path, DownloadStatus::Done, None);
+            }
+            Event::Failed { id, error } => {
+                rt.state.on_download_progress(id, 0, 0, String::new(), DownloadStatus::Failed, Some(error));
+            }
+            Event::Toast(m) => rt.state.toast(m),
+            Event::Ended => {}
+        }
+        let watching = rt.state.screen == Screen::Downloads && rt.state.download_tab == DownloadTab::Files;
+        keep_awake(&AWAKE_VIDEO, watching && ytdlp::is_downloading());
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hb_rs_page_context(token: u64, json: *const c_char) {
+        ytdlp::on_page_context(token, &cstr_to_string(json));
     }
 
     #[unsafe(no_mangle)]
@@ -805,6 +868,25 @@ mod ios_app {
             rt.state.save_session_snapshot();
             rt.state.store.save(&rt.data_dir);
         });
+        IN_BACKGROUND.store(true, Ordering::Relaxed);
+        TORRENTS_QUIET.store(TORRENTS.get().is_none(), Ordering::Relaxed);
+        match TORRENTS.get() {
+            Some(t) => t.background(),
+            None => end_background_time(),
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hb_rs_foreground() {
+        IN_BACKGROUND.store(false, Ordering::Relaxed);
+        with_torrents(|t| t.foreground());
+    }
+
+    /// A .torrent file handed over by another app, already copied to [path].
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hb_rs_open_torrent_file(path: *const c_char) {
+        let p = cstr_to_string(path);
+        with_rt(|rt| rt.state.start_torrent_url(p));
     }
 
     #[unsafe(no_mangle)]
@@ -1031,9 +1113,28 @@ mod ios_app {
     #[unsafe(no_mangle)]
     pub extern "C" fn hb_rs_sniffed_stream(tab_id: u64, url: *const c_char) {
         let u = cstr_to_string(url);
+        let path = u.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+        // Not the video itself: subtitles, and small clips pages load for previews
+        if ["subtitle", "caption", "preview", "thumb", "sprite", "teaser"].iter().any(|w| path.contains(w)) {
+            return;
+        }
+        let is_list = |l: &str| l.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8");
         with_rt(|rt| {
-            rt.sniffed_streams.insert(tab_id, u.clone());
-            rt.state.on_sniffed_stream(tab_id, u);
+            let Some(page) = rt.state.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()) else { return };
+            let seen = rt.sniffed_streams.entry(tab_id).or_default();
+            if seen.0 != page {
+                *seen = (page, Vec::new());
+            }
+            // The first playlist names the whole video; the ones after it, and pieces, are parts of it
+            let first = seen.1.is_empty() || (is_list(&u) && !seen.1.iter().any(|l| is_list(l)));
+            if first {
+                seen.1.insert(0, u.clone());
+            } else if is_list(&u) && seen.1.len() < 4 && !seen.1.contains(&u) {
+                seen.1.push(u.clone());
+            }
+            if first {
+                rt.state.on_sniffed_stream(tab_id, u);
+            }
         });
     }
 

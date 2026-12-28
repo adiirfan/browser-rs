@@ -761,9 +761,9 @@ static NSString *jsStringLiteral(NSString *s) {
         }
     }
 
-    // Handle magnet: links cleanly via Rust dialog/toast
     if ([url.scheme.lowercaseString isEqualToString:@"magnet"]) {
-        hb_rs_toast("Magnet links are not supported in the iOS Safari sandbox");
+        hb_rs_open_url(urlStr.UTF8String);
+        [self requestRedraw];
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
@@ -794,6 +794,13 @@ static NSString *jsStringLiteral(NSString *s) {
 
     if (@available(iOS 14.5, *)) {
         if (action.shouldPerformDownload) {
+            // Links marked as downloads go through our own list, which also spots .torrent files
+            if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
+                hb_rs_download_requested(urlStr.UTF8String, (url.lastPathComponent ?: @"").UTF8String, "", 0);
+                [self requestRedraw];
+                decisionHandler(WKNavigationActionPolicyCancel);
+                return;
+            }
             decisionHandler(WKNavigationActionPolicyDownload);
             return;
         }
@@ -1348,6 +1355,33 @@ totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
 @property (nonatomic, strong) UIWindow *window;
 @end
 
+static UIBackgroundTaskIdentifier gBackgroundTask;
+
+static void endBackgroundTask(void) {
+    if (gBackgroundTask == UIBackgroundTaskInvalid) return;
+    UIBackgroundTaskIdentifier task = gBackgroundTask;
+    gBackgroundTask = UIBackgroundTaskInvalid;
+    [[UIApplication sharedApplication] endBackgroundTask:task];
+}
+
+// A link or file another app (or Files) opened with us
+static void openIncomingURL(NSURL *url) {
+    if (url.isFileURL && [url.pathExtension.lowercaseString isEqualToString:@"torrent"]) {
+        // The original may only be readable right now, so keep a copy
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSString *name = [NSString stringWithFormat:@"%@.torrent", [NSUUID UUID].UUIDString];
+        NSURL *copy = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+        NSError *err = nil;
+        BOOL ok = [[NSFileManager defaultManager] copyItemAtURL:url toURL:copy error:&err];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (ok) hb_rs_open_torrent_file(copy.path.UTF8String);
+        else hb_rs_toast("Couldn't read the .torrent file");
+    } else {
+        hb_rs_open_url(url.absoluteString.UTF8String);
+    }
+    [gRoot requestRedraw];
+}
+
 @implementation HBSceneDelegate
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
@@ -1360,10 +1394,9 @@ totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
 
     UIOpenURLContext *ctx = opts.URLContexts.anyObject;
     if (ctx && ctx.URL) {
-        NSString *u = ctx.URL.absoluteString;
+        NSURL *u = ctx.URL;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            hb_rs_open_url(u.UTF8String);
-            [gRoot requestRedraw];
+            openIncomingURL(u);
         });
     }
 }
@@ -1371,16 +1404,22 @@ totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
     UIOpenURLContext *ctx = URLContexts.anyObject;
     if (ctx && ctx.URL) {
-        hb_rs_open_url(ctx.URL.absoluteString.UTF8String);
-        [gRoot requestRedraw];
+        openIncomingURL(ctx.URL);
     }
 }
 
 - (void)sceneDidEnterBackground:(UIScene *)scene {
+    // Time to stop torrents cleanly, or finish a video, before iOS freezes the app
+    endBackgroundTask();
+    gBackgroundTask = [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"downloads" expirationHandler:^{
+        endBackgroundTask();
+    }];
     hb_rs_background();
 }
 
 - (void)sceneWillEnterForeground:(UIScene *)scene {
+    endBackgroundTask();
+    hb_rs_foreground();
     [gRoot requestRedraw];
 }
 
@@ -1621,6 +1660,85 @@ void hb_host_open_download(const char *path, const char *mime) {
         avc.popoverPresentationController.sourceView = gRoot.view;
         [gRoot presentViewController:avc animated:YES completion:nil];
     }
+}
+
+const char *hb_host_downloads_dir(void) {
+    static NSString *dir;
+    dir = downloadsDirectory();
+    return dir.UTF8String;
+}
+
+void hb_host_set_keep_awake(bool on) {
+    [UIApplication sharedApplication].idleTimerDisabled = on;
+}
+
+void hb_host_background_done(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        endBackgroundTask();
+    });
+}
+
+// Video links the page itself shows, the one nearest the middle of the screen first
+static NSString *const kPageVideosJS = @"\
+const out = [];\n\
+const add = (u) => { if (typeof u === 'string' && /^https?:/i.test(u) && !out.includes(u)) out.push(u); };\n\
+const far = (el) => {\n\
+  const r = el.getBoundingClientRect();\n\
+  return r.width > 0 && r.height > 0 ? Math.abs((r.top + r.bottom - innerHeight) / 2) : 1e9;\n\
+};\n\
+const players = [...document.querySelectorAll('shreddit-player, shreddit-player-2, video')];\n\
+players.sort((a, b) => far(a) - far(b));\n\
+for (const p of players.slice(0, 2)) {\n\
+  add(p.tagName === 'VIDEO' ? p.currentSrc || p.src : p.getAttribute('src'));\n\
+}\n\
+const og = document.querySelector('meta[property=\"og:video:secure_url\"], meta[property=\"og:video\"]');\n\
+if (og && /\\.(mp4|m4v|mov|m3u8)(\\?|$)/i.test(og.content)) add(og.content);\n\
+return out;";
+
+// Collects what yt-dlp may need from the open page: its cookies, browser name and video links.
+// They stay on the phone and only go to the sites they belong to.
+void hb_host_page_context(uint64_t token, const char *page_url) {
+    NSString *page = safeNSString(page_url);
+    HBTab *tab = gRoot.tabs[@(gRoot.activeTabId)];
+    WKWebView *web = tab.webView;
+    BOOL open = web && [web.URL.absoluteString isEqualToString:page];
+    NSMutableDictionary *ctx = [@{@"cookies": @[], @"links": @[], @"ua": @"", @"title": (open ? web.title : nil) ?: @""} mutableCopy];
+    __block BOOL sent = NO;
+    void (^finish)(void) = ^{
+        if (sent) return;
+        sent = YES;
+        NSData *d = [NSJSONSerialization dataWithJSONObject:ctx options:0 error:nil];
+        NSString *s = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"{}";
+        hb_rs_page_context(token, s.UTF8String);
+    };
+    // A page that is stuck must not hold up the download
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), finish);
+
+    dispatch_group_t all = dispatch_group_create();
+    WKWebsiteDataStore *store = open ? web.configuration.websiteDataStore : [WKWebsiteDataStore defaultDataStore];
+    dispatch_group_enter(all);
+    [store.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+        NSMutableArray *list = [NSMutableArray array];
+        for (NSHTTPCookie *c in cookies) {
+            [list addObject:@[c.domain, c.path, @(c.secure), @((int64_t)c.expiresDate.timeIntervalSince1970), c.name, c.value]];
+        }
+        ctx[@"cookies"] = list;
+        dispatch_group_leave(all);
+    }];
+    if (open) {
+        dispatch_group_enter(all);
+        [web evaluateJavaScript:@"navigator.userAgent" completionHandler:^(id r, __unused NSError *e) {
+            if ([r isKindOfClass:[NSString class]]) ctx[@"ua"] = r;
+            dispatch_group_leave(all);
+        }];
+        dispatch_group_enter(all);
+        [web callAsyncJavaScript:kPageVideosJS arguments:nil inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
+               completionHandler:^(id r, __unused NSError *e) {
+            if ([r isKindOfClass:[NSArray class]] && [NSJSONSerialization isValidJSONObject:r]) ctx[@"links"] = r;
+            dispatch_group_leave(all);
+        }];
+    }
+    dispatch_group_notify(all, dispatch_get_main_queue(), finish);
 }
 
 void hb_host_share_text(const char *text) {

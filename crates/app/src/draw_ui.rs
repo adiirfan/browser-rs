@@ -768,7 +768,7 @@ fn draw_settings_screen(
 
     let s = &st.store.settings;
         let upd_sub = if st.update_status.is_empty() {
-            "Holo Browser v2.1.8 · adiirfan/browser-rs".into()
+            "Holo Browser v2.2.0 · adiirfan/browser-rs".into()
         } else {
             st.update_status.clone()
         };
@@ -1205,11 +1205,25 @@ fn draw_video_formats_overlay(
     batch.rect(Rect::new(0.0, top + 60.0 * d, w, 1.0 * d), Rgba::hex(DIVIDER), 0.0);
 
     if loading {
-        r.text(gl, batch, "Inspecting page with yt-dlp (first run unpacks Python)...", 18.0 * d, top + 96.0 * d, 13.5 * d, w - 36.0 * d, Rgba::hex(TEXT), Weight::Regular);
+        r.text(gl, batch, "Looking for videos on this page...", 18.0 * d, top + 96.0 * d, 13.5 * d, w - 36.0 * d, Rgba::hex(TEXT), Weight::Regular);
         return;
     }
     if let Some(err) = error {
-        r.text(gl, batch, err, 18.0 * d, top + 96.0 * d, 13.5 * d, w - 36.0 * d, Rgba::hex(HOLO_RED), Weight::Regular);
+        let (em, max) = (13.5 * d, w - 36.0 * d);
+        let mut lines = vec![String::new()];
+        for word in err.split_whitespace() {
+            let line = lines.last_mut().unwrap();
+            let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if line.is_empty() || lines.len() == 3 || r.measure(&longer, em, f32::MAX, Weight::Regular) <= max {
+                *lines.last_mut().unwrap() = longer;
+            } else {
+                lines.push(word.to_string());
+            }
+        }
+        for (i, line) in lines.iter().enumerate() {
+            let y = top + (90.0 + i as f32 * 21.0) * d;
+            r.text(gl, batch, line, 18.0 * d, y, em, max, Rgba::hex(HOLO_RED), Weight::Regular);
+        }
         return;
     }
     for (i, f) in formats.iter().take(6).enumerate() {

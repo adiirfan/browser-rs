@@ -124,6 +124,29 @@ fn engine_resumes_after_restart_without_redownloading() {
 }
 
 #[test]
+fn engine_keeps_its_torrents_when_both_folders_move() {
+    // iOS gives an app a new home folder with every update, with its files moved along
+    let p = seeded("moved.bin");
+    let peer = p.seeder.listen_port().unwrap();
+    let a = Engine::start(config(&p.down_folder, &p.down_state)).unwrap();
+    let id = a.add_bytes_with_peer(&p.torrent, ("127.0.0.1", peer)).unwrap().id;
+    wait(&a, id, Duration::from_secs(20), |s| s.finished).expect("never finished");
+    a.stop();
+    p.seeder.stop();
+
+    let home = p.down_folder.parent().unwrap().join("new-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let (folder, state) = (home.join("down"), home.join("state"));
+    std::fs::rename(&p.down_folder, &folder).unwrap();
+    std::fs::rename(&p.down_state, &state).unwrap();
+    let b = Engine::start(config(&folder, &state)).unwrap();
+    let s = wait(&b, id, Duration::from_secs(20), |s| s.state != "initializing").expect("never came back");
+    assert!(s.finished, "came back as {} with {} bytes ({:?})", s.state, s.done, s.error);
+    assert_eq!(std::fs::read(folder.join(&s.files[0].path)).unwrap(), p.data);
+    assert!(!p.down_folder.exists(), "the old folder was made again");
+}
+
+#[test]
 fn engine_keeps_hostile_paths_inside_the_folder() {
     // A hand-made .torrent whose only file is called "../escape.txt"
     let tmp = tempfile::tempdir().unwrap();
