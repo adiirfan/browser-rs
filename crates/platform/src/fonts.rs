@@ -2,7 +2,17 @@
 
 use browser_draw::font::FontSet;
 
+#[cfg(target_os = "android")]
 const DIR: &str = "/system/fonts";
+
+#[cfg(target_os = "ios")]
+static IOS_FONT_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "ios")]
+pub fn set_font_dir(dir: String) {
+    let _ = IOS_FONT_DIR.set(dir);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Weight {
     Light = 0,
@@ -11,7 +21,15 @@ pub enum Weight {
     Bold = 3,
 }
 
+#[cfg(target_os = "android")]
 const FALLBACK: &[(&str, u32)] = &[("NotoSansCJK-Regular.ttc", 0), ("DroidSansFallback.ttf", 0)];
+
+#[cfg(target_os = "ios")]
+const FALLBACK: &[(&str, u32)] = &[
+    ("NotoSansJP-Regular.ttf", 0),
+    ("/System/Library/Fonts/Core/HelveticaNeue.ttc", 0),
+    ("/System/Library/Fonts/CoreUI/SFUI.ttf", 0),
+];
 
 /// The phone's fonts for one weight, with lighter or heavier Roboto and then
 /// the wide-coverage fonts behind it for anything missing.
@@ -64,7 +82,16 @@ fn map(name: &str) -> Option<&'static [u8]> {
     if let Some(&(_, b)) = maps.iter().find(|(n, _)| *n == name) {
         return Some(b);
     }
-    let file = std::fs::File::open(format!("{DIR}/{name}")).ok()?;
+    let path = if name.starts_with('/') {
+        name.to_string()
+    } else {
+        #[cfg(target_os = "android")]
+        let base = DIR;
+        #[cfg(target_os = "ios")]
+        let base = IOS_FONT_DIR.get().map(|s| s.as_str()).unwrap_or(".");
+        format!("{base}/{name}")
+    };
+    let file = std::fs::File::open(&path).ok()?;
     // Safety: system font files are read-only and never change while we run.
     let mmap = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     let bytes: &'static [u8] = &Box::leak(Box::new(mmap))[..];

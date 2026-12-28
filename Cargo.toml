@@ -6,6 +6,7 @@ members = [
     "crates/draw",
     "crates/platform",
     "crates/app",
+    "crates/ios",
 ]
 exclude = [
     "torrent",

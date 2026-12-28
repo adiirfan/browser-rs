@@ -3,15 +3,22 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "android")]
 use glow::HasContext;
 use browser_draw::atlas::ShelfPacker;
-use browser_draw::batch::{Batch, Instance};
+#[cfg(target_os = "android")]
+use browser_draw::batch::Instance;
+use browser_draw::batch::Batch;
 use browser_draw::font::FontSet;
 
 use crate::fonts::{self, Weight};
+use crate::GpuCtx;
 use browser_draw::slots::SlotPool;
 use browser_draw::text::layout_line;
 use browser_draw::{Rect, Rgba};
+
+#[cfg(target_os = "android")]
+const GL_RING: usize = 3;
 
 /// Texture sizes, set by each app.
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +42,7 @@ impl RendererConfig {
         RendererConfig { image_atlas: (2048, 3072), image_atlas_max_h: 4096, glyph_atlas: (1024, 1024) };
 }
 
+#[cfg(target_os = "android")]
 const VS: &str = r#"#version 300 es
 layout(location = 0) in vec4 a_rect;
 layout(location = 1) in vec4 a_color;
@@ -43,8 +51,8 @@ layout(location = 3) in vec4 a_params;
 layout(location = 4) in vec4 a_extra;
 uniform vec2 u_screen;
 out vec2 v_local;
-out vec2 v_uv;
-flat out vec4 v_color;
+out mediump vec2 v_uv;
+flat out mediump vec4 v_color;
 flat out vec4 v_params;
 flat out vec4 v_extra;
 flat out vec2 v_size;
@@ -60,17 +68,19 @@ void main() {
     gl_Position = vec4(p.x / u_screen.x * 2.0 - 1.0, 1.0 - p.y / u_screen.y * 2.0, 0.0, 1.0);
 }"#;
 
+// Keep SDF coordinates highp for crisp edges on tall screens; colors/UVs/alpha run in mediump (fp16 on mobile GPUs).
+#[cfg(target_os = "android")]
 const FS: &str = r#"#version 300 es
 precision highp float;
 in vec2 v_local;
-in vec2 v_uv;
-flat in vec4 v_color;
+in mediump vec2 v_uv;
+flat in mediump vec4 v_color;
 flat in vec4 v_params;
 flat in vec4 v_extra;
 flat in vec2 v_size;
-uniform sampler2D u_icons;
-uniform sampler2D u_glyphs;
-out vec4 o;
+uniform mediump sampler2D u_icons;
+uniform mediump sampler2D u_glyphs;
+out mediump vec4 o;
 
 // Signed distance to a rounded rectangle centred on 0 (negative inside), in px.
 float sd_round_rect(vec2 p, vec2 half_size, float r) {
@@ -88,16 +98,17 @@ void main() {
         return;
     }
     if (kind > 0.5) {                                   // image
-        vec4 c = texture(u_icons, v_uv) * v_color.a;
+        mediump vec4 c = texture(u_icons, v_uv) * v_color.a;
         if (v_extra.x > 0.0) {
-            c *= clamp(0.5 - sd_round_rect(p, half_size, v_extra.x), 0.0, 1.0);
+            mediump float mask = clamp(0.5 - sd_round_rect(p, half_size, v_extra.x), 0.0, 1.0);
+            c *= mask;
         }
         o = c;
         return;
     }
     float d = sd_round_rect(p, half_size, v_params.x);  // shape
     float soft = v_params.z;
-    float a = soft > 0.0 ? 1.0 - smoothstep(-soft, 0.0, d) : clamp(0.5 - d, 0.0, 1.0);
+    mediump float a = soft > 0.0 ? 1.0 - smoothstep(-soft, 0.0, d) : clamp(0.5 - d, 0.0, 1.0);
     if (v_params.y > 0.0) {
         a *= clamp(0.5 + d + v_params.y, 0.0, 1.0);
     }
@@ -114,6 +125,7 @@ struct GlyphSlot {
 }
 
 struct Atlas {
+    #[cfg(target_os = "android")]
     tex: glow::Texture,
     packer: ShelfPacker,
     /// Set when it filled up; it is emptied at the start of the next frame so
@@ -122,6 +134,7 @@ struct Atlas {
 }
 
 impl Atlas {
+    #[cfg(target_os = "android")]
     fn new(gl: &glow::Context, internal: u32, format: u32, (w, h): (u32, u32)) -> Atlas {
         unsafe {
             let tex = gl.create_texture().expect("atlas texture");
@@ -142,7 +155,13 @@ impl Atlas {
         }
     }
 
+    #[cfg(target_os = "ios")]
+    fn new_ios((w, h): (u32, u32)) -> Atlas {
+        Atlas { packer: ShelfPacker::new(w, h), full: false }
+    }
+
     /// Copy `pixels` in; returns normalised uv, or `None` (and marks full).
+    #[cfg(target_os = "android")]
     fn put(&mut self, gl: &glow::Context, w: u32, h: u32, format: u32, pixels: &[u8]) -> Option<[f32; 4]> {
         if self.full {
             return None;
@@ -163,13 +182,37 @@ impl Atlas {
         let (sw, sh) = (sw as f32, sh as f32);
         Some([x as f32 / sw, y as f32 / sh, (x + w) as f32 / sw, (y + h) as f32 / sh])
     }
+
+    #[cfg(target_os = "ios")]
+    fn put_glyph(&mut self, gpu: &GpuCtx, w: u32, h: u32, pixels: &[u8]) -> Option<[f32; 4]> {
+        if self.full {
+            return None;
+        }
+        let Some((x, y)) = self.packer.alloc(w, h) else {
+            self.full = true;
+            return None;
+        };
+        gpu.upload_glyphs(x, y, w, h, pixels);
+        let (sw, sh) = self.packer.size();
+        let (sw, sh) = (sw as f32, sh as f32);
+        Some([x as f32 / sw, y as f32 / sh, (x + w) as f32 / sw, (y + h) as f32 / sh])
+    }
 }
 
 pub struct Renderer {
+    #[cfg(target_os = "android")]
     program: glow::Program,
-    vao: glow::VertexArray,
-    vbo: glow::Buffer,
+    #[cfg(target_os = "android")]
+    vaos: [glow::VertexArray; GL_RING],
+    #[cfg(target_os = "android")]
+    vbos: [glow::Buffer; GL_RING],
+    #[cfg(target_os = "android")]
+    vbo_caps: [usize; GL_RING],
+    #[cfg(target_os = "android")]
+    vbo_idx: usize,
+    #[cfg(target_os = "android")]
     u_screen: Option<glow::UniformLocation>,
+    #[cfg(target_os = "android")]
     icons: Atlas,
     /// Icon slots inside `icons`; sized by the first icon drawn.
     icon_slots: Option<SlotPool>,
@@ -190,9 +233,11 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(gl: &glow::Context, cfg: RendererConfig) -> Renderer {
+    pub fn new(gl: &GpuCtx, cfg: RendererConfig) -> Renderer {
+        #[cfg(target_os = "android")]
         unsafe {
             let program = gl.create_program().expect("program");
+            let mut shaders = Vec::with_capacity(2);
             for (kind, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, FS)] {
                 let sh = gl.create_shader(kind).expect("shader");
                 gl.shader_source(sh, src);
@@ -201,31 +246,46 @@ impl Renderer {
                     log::error!("shader: {}", gl.get_shader_info_log(sh));
                 }
                 gl.attach_shader(program, sh);
+                shaders.push(sh);
             }
             gl.link_program(program);
             if !gl.get_program_link_status(program) {
                 log::error!("link: {}", gl.get_program_info_log(program));
             }
+            for sh in shaders {
+                gl.detach_shader(program, sh);
+                gl.delete_shader(sh);
+            }
             gl.use_program(Some(program));
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_icons").as_ref(), 0);
             gl.uniform_1_i32(gl.get_uniform_location(program, "u_glyphs").as_ref(), 1);
 
-            let vao = gl.create_vertex_array().expect("vao");
-            let vbo = gl.create_buffer().expect("vbo");
-            gl.bind_vertex_array(Some(vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             let stride = std::mem::size_of::<Instance>() as i32;
-            for loc in 0..5u32 {
-                gl.enable_vertex_attrib_array(loc);
-                gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, stride, (loc * 16) as i32);
-                gl.vertex_attrib_divisor(loc, 1);
+            let mut vaos = Vec::with_capacity(GL_RING);
+            let mut vbos = Vec::with_capacity(GL_RING);
+            for _ in 0..GL_RING {
+                let vao = gl.create_vertex_array().expect("vao");
+                let vbo = gl.create_buffer().expect("vbo");
+                gl.bind_vertex_array(Some(vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+                for loc in 0..5u32 {
+                    gl.enable_vertex_attrib_array(loc);
+                    gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, stride, (loc * 16) as i32);
+                    gl.vertex_attrib_divisor(loc, 1);
+                }
+                vaos.push(vao);
+                vbos.push(vbo);
             }
+            let vaos: [glow::VertexArray; GL_RING] = vaos.try_into().expect("vaos");
+            let vbos: [glow::Buffer; GL_RING] = vbos.try_into().expect("vbos");
 
             Renderer {
                 u_screen: gl.get_uniform_location(program, "u_screen"),
                 program,
-                vao,
-                vbo,
+                vaos,
+                vbos,
+                vbo_caps: [0; GL_RING],
+                vbo_idx: 0,
                 icons: Atlas::new(gl, glow::RGBA8, glow::RGBA, cfg.image_atlas),
                 glyphs: Atlas::new(gl, glow::R8, glow::RED, cfg.glyph_atlas),
                 icon_slots: None,
@@ -239,6 +299,23 @@ impl Renderer {
                 spent_glyphs: Duration::ZERO,
                 spent_fonts: Duration::ZERO,
                 glyph_budget: Duration::from_millis(3),
+            }
+        }
+        #[cfg(target_os = "ios")]
+        {
+            gl.init_atlases(cfg.image_atlas, cfg.glyph_atlas);
+            Renderer {
+                glyphs: Atlas::new_ios(cfg.glyph_atlas),
+                icon_slots: None,
+                icon_h: cfg.image_atlas.1,
+                cfg,
+                glyph_keys: HashMap::new(),
+                fonts: [None, Some(fonts::load_weight(Weight::Regular)), None, None],
+                last_log: Instant::now() - Duration::from_secs(60),
+                redraw: false,
+                spent_glyphs: Duration::ZERO,
+                spent_fonts: Duration::ZERO,
+                glyph_budget: Duration::from_millis(6),
             }
         }
     }
@@ -298,7 +375,7 @@ impl Renderer {
 
     /// Make room for `count` icons of `px` pixels: the atlas grows taller,
     /// copying what's in it, so every icon stays where it is.
-    pub fn reserve_icons(&mut self, gl: &glow::Context, count: usize, px: u32) {
+    pub fn reserve_icons(&mut self, gl: &GpuCtx, count: usize, px: u32) {
         if px == 0 || self.icon_slots.as_ref().is_some_and(|p| p.slot_size() != px) {
             return;
         }
@@ -306,20 +383,27 @@ impl Renderer {
         if need <= self.icon_h {
             return;
         }
-        let w = self.cfg.image_atlas.0 as i32;
-        unsafe {
-            let old = self.icons.tex;
-            let new = Atlas::new(gl, glow::RGBA8, glow::RGBA, (self.cfg.image_atlas.0, need)).tex;
-            // Copy the old pixels across through a framebuffer that reads the old texture.
-            let fbo = gl.create_framebuffer().expect("framebuffer");
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
-            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(old), 0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(new));
-            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, self.icon_h as i32);
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-            gl.delete_framebuffer(fbo);
-            gl.delete_texture(old);
-            self.icons.tex = new;
+        #[cfg(target_os = "android")]
+        {
+            let w = self.cfg.image_atlas.0 as i32;
+            unsafe {
+                let old = self.icons.tex;
+                let new = Atlas::new(gl, glow::RGBA8, glow::RGBA, (self.cfg.image_atlas.0, need)).tex;
+                // Copy the old pixels across through a framebuffer that reads the old texture.
+                let fbo = gl.create_framebuffer().expect("framebuffer");
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(old), 0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(new));
+                gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, self.icon_h as i32);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(old);
+                self.icons.tex = new;
+            }
+        }
+        #[cfg(target_os = "ios")]
+        {
+            gl.grow_icons(self.cfg.image_atlas.0, self.icon_h, need);
         }
         log::info!("icon atlas grown {}x{} -> {}x{need} for {count} icons", self.cfg.image_atlas.0, self.icon_h, self.cfg.image_atlas.0);
         self.icon_h = need;
@@ -348,7 +432,7 @@ impl Renderer {
     /// Put a square icon in a slot (reusing the slot drawn longest ago when
     /// all are taken); returns its uv. `None` when every slot is already
     /// drawn this frame.
-    pub fn icon(&mut self, gl: &glow::Context, key: &str, rgba: &[u8], w: u32, h: u32) -> Option<[f32; 4]> {
+    pub fn icon(&mut self, gl: &GpuCtx, key: &str, rgba: &[u8], w: u32, h: u32) -> Option<[f32; 4]> {
         if w != h || rgba.len() != (w * h * 4) as usize {
             log::warn!("icon {key}: not a square RGBA image ({w}x{h})");
             return None;
@@ -367,6 +451,7 @@ impl Renderer {
         let Some((x, y)) = slots.insert(key) else {
             return None;
         };
+        #[cfg(target_os = "android")]
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.icons.tex));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
@@ -374,6 +459,10 @@ impl Renderer {
                 glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32, h as i32, glow::RGBA,
                 glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rgba)),
             );
+        }
+        #[cfg(target_os = "ios")]
+        {
+            gl.upload_icons(x, y, w, h, rgba);
         }
         Some(self.slot_uv((x, y), w))
     }
@@ -408,7 +497,7 @@ impl Renderer {
     /// Lay out one line at an Android-style em size and queue its glyphs.
     /// Returns the laid-out width.
     #[allow(clippy::too_many_arguments)]
-    pub fn text(&mut self, gl: &glow::Context, batch: &mut Batch, s: &str, x: f32, baseline: f32, em_px: f32, max_w: f32, color: Rgba, weight: Weight) -> f32 {
+    pub fn text(&mut self, gl: &GpuCtx, batch: &mut Batch, s: &str, x: f32, baseline: f32, em_px: f32, max_w: f32, color: Rgba, weight: Weight) -> f32 {
         self.text_spaced(gl, batch, s, x, baseline, em_px, 0.0, max_w, color, weight)
     }
 
@@ -416,7 +505,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn text_spaced(
         &mut self,
-        gl: &glow::Context,
+        gl: &GpuCtx,
         batch: &mut Batch,
         s: &str,
         x: f32,
@@ -449,9 +538,15 @@ impl Renderer {
                     let fonts = self.fonts[weight as usize].as_ref().expect("loaded above");
                     let slot = match fonts.raster(c, px) {
                         None => Some(None),
-                        Some(g) => self.glyphs.put(gl, g.w, g.h, glow::RED, &g.coverage).map(|uv| {
-                            Some(GlyphSlot { uv, w: g.w as f32, h: g.h as f32, left: g.left, top: g.top })
-                        }),
+                        Some(g) => {
+                            #[cfg(target_os = "android")]
+                            let uv = self.glyphs.put(gl, g.w, g.h, glow::RED, &g.coverage);
+                            #[cfg(target_os = "ios")]
+                            let uv = self.glyphs.put_glyph(gl, g.w, g.h, &g.coverage);
+                            uv.map(|uv| {
+                                Some(GlyphSlot { uv, w: g.w as f32, h: g.h as f32, left: g.left, top: g.top })
+                            })
+                        }
                     };
                     self.spent_glyphs += t.elapsed();
                     match slot {
@@ -474,13 +569,14 @@ impl Renderer {
         line.width + spacing_px * line.glyphs.len().saturating_sub(1) as f32
     }
 
-    pub fn draw(&mut self, gl: &glow::Context, batch: &Batch, screen: (i32, i32)) {
+    pub fn draw(&mut self, gl: &GpuCtx, batch: &Batch, screen: (i32, i32)) {
         self.draw_layer(gl, batch, screen, true);
     }
 
     /// `clear: false` draws over what's already there (the gallery's photo).
-    pub fn draw_layer(&mut self, gl: &glow::Context, batch: &Batch, screen: (i32, i32), clear: bool) {
+    pub fn draw_layer(&mut self, gl: &GpuCtx, batch: &Batch, screen: (i32, i32), clear: bool) {
         let items = batch.instances();
+        #[cfg(target_os = "android")]
         unsafe {
             gl.viewport(0, 0, screen.0, screen.1);
             if clear {
@@ -490,11 +586,20 @@ impl Renderer {
             if items.is_empty() {
                 return;
             }
+            let bytes = bytemuck::cast_slice(items);
+            let idx = self.vbo_idx;
+            self.vbo_idx = (idx + 1) % GL_RING;
+
             gl.use_program(Some(self.program));
             gl.uniform_2_f32(self.u_screen.as_ref(), screen.0 as f32, screen.1 as f32);
-            gl.bind_vertex_array(Some(self.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(items), glow::STREAM_DRAW);
+            gl.bind_vertex_array(Some(self.vaos[idx]));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbos[idx]));
+            if bytes.len() > self.vbo_caps[idx] {
+                let cap = bytes.len().next_power_of_two().max(16 * 1024);
+                gl.buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STREAM_DRAW);
+                self.vbo_caps[idx] = cap;
+            }
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.icons.tex));
             gl.active_texture(glow::TEXTURE1);
@@ -502,6 +607,10 @@ impl Renderer {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, items.len() as i32);
+        }
+        #[cfg(target_os = "ios")]
+        {
+            gl.draw(bytemuck::cast_slice(items), items.len() as u32, screen.0 as f32, screen.1 as f32, clear);
         }
         if self.last_log.elapsed() >= Duration::from_secs(5) {
             log::info!("draw calls: 1, instances: {}", items.len());

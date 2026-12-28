@@ -170,6 +170,23 @@ test('a tap over an embedded frame picks the whole frame', async page => {
   assert.strictEqual(await page.evaluate(() => __jhPicker.selector()), '#frame');
 });
 
+test('a tap on an ad frame stacked above everything picks it', async page => {
+  await page.evaluate(() => {
+    window.frameClicked = 0;
+    const ad = document.createElement('iframe');
+    ad.id = 'sticky-ad';
+    ad.style.cssText = 'position:fixed;left:0;bottom:0;width:100%;height:100px;border:0;z-index:2147483647';
+    ad.srcdoc = "<button id=b style='width:100%;height:90px'>ad</button><script>document.getElementById('b').onclick=()=>parent.frameClicked=1</script>";
+    document.body.appendChild(ad);
+  });
+  await page.waitForTimeout(300);
+  await page.evaluate(() => __jhPicker.start());
+  await page.touchscreen.tap(100, 750);
+  await page.waitForTimeout(300);
+  assert.strictEqual(await page.evaluate(() => window.frameClicked), 0);
+  assert.strictEqual(await page.evaluate(() => __jhPicker.current && __jhPicker.current.id), 'sticky-ad');
+});
+
 test('stop gives taps back to the page', async page => {
   await page.evaluate(() => { window.clicked = 0; document.getElementById('link').addEventListener('click', e => { e.preventDefault(); window.clicked++; }); });
   await page.evaluate(() => { __jhPicker.start(); __jhPicker.stop(); });

@@ -1,0 +1,21 @@
+[package]
+name = "browser-ios"
+edition.workspace = true
+version.workspace = true
+description = "Holo Browser for iOS: Rust Dark Holo UI (Metal) + Safari WKWebView + adblock-rust"
+
+[[bin]]
+name = "HoloBrowser"
+path = "src/main.rs"
+
+[dependencies]
+browser-core = { path = "../core" }
+browser-draw = { path = "../draw" }
+browser-platform = { path = "../platform" }
+jellyblock = { path = "../../blocker", features = ["content-blocking"] }
+log = "0.4"
+serde_json = "1"
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"

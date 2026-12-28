@@ -19,6 +19,7 @@ import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.display.DisplayManager;
 import android.media.AudioManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -33,6 +34,7 @@ import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.Base64;
 import android.util.Log;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -90,6 +92,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -117,6 +120,8 @@ public class MainActivity extends Activity {
     private long nextBlobToken = 1L;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService netPool = Executors.newFixedThreadPool(4);
+    private final AtomicLong suggestSeq = new AtomicLong(0);
+    private Runnable pendingSuggest = null;
     private final Map<Long, WebView> webViews = new HashMap<>();
     private final Set<Long> incognitoTabs = new HashSet<>();
     private final Map<Long, WebView> pendingPopups = new HashMap<>();
@@ -156,6 +161,13 @@ public class MainActivity extends Activity {
     private FrameLayout root;
     private TextureView glView;
     private Surface glSurface = null;
+    private float maxRefreshHz = 0f;
+    private DisplayManager displayManager;
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int displayId) { applyMaxRefreshRate(); }
+        @Override public void onDisplayRemoved(int displayId) { applyMaxRefreshRate(); }
+        @Override public void onDisplayChanged(int displayId) { applyMaxRefreshRate(); }
+    };
     private FrameLayout webContainer;
     private FrameLayout fullscreenContainer;
     private EditText urlInput;
@@ -175,6 +187,8 @@ public class MainActivity extends Activity {
     private boolean settingDnt = true;
 
     private String cachedPickerJs = null;
+    /** Tab with the element picker on (0 = none): its page may not navigate or open windows. */
+    private long pickingTabId = 0;
     private String cachedVideoJs = null;
     private String cachedMediaSessionJs = null;
     private ValueCallback<Uri[]> fileUploadCallback = null;
@@ -223,7 +237,7 @@ public class MainActivity extends Activity {
                                 | android.view.WindowInsets.Type.displayCutout());
                 nativeInsets(i.top, i.bottom);
             } else {
-                nativeInsets(insets.getStableInsetTop(), insets.getStableInsetBottom());
+                nativeInsets(insets.getSystemWindowInsetTop(), insets.getSystemWindowInsetBottom());
             }
             return v.onApplyWindowInsets(insets);
         });
@@ -269,6 +283,12 @@ public class MainActivity extends Activity {
                 else if (act == MotionEvent.ACTION_UP) kind = 2;
                 else if (act == MotionEvent.ACTION_CANCEL) kind = 3;
                 if (kind >= 0) {
+                    if (kind == 1) {
+                        int hist = ev.getHistorySize();
+                        for (int i = 0; i < hist; i++) {
+                            nativeTouch(1, ev.getHistoricalX(i), ev.getHistoricalY(i));
+                        }
+                    }
                     nativeTouch(kind, ev.getX(), ev.getY());
                     return true;
                 }
@@ -285,11 +305,13 @@ public class MainActivity extends Activity {
                     try { glSurface.release(); } catch (Throwable ignored) {}
                 }
                 glSurface = new Surface(st);
+                applySurfaceFrameRate(glSurface);
                 nativeSurfaceReady(glSurface);
             }
             @Override
             public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
                 if (glSurface != null && glSurface.isValid()) {
+                    applySurfaceFrameRate(glSurface);
                     nativeSurfaceReady(glSurface);
                 }
             }
@@ -339,8 +361,6 @@ public class MainActivity extends Activity {
         });
         root.addView(findInput);
 
-        setContentView(root);
-
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
@@ -381,6 +401,60 @@ public class MainActivity extends Activity {
         String initialUrl = extractIntentUrl(getIntent());
         managedDownloads = new ManagedDownloads(this, main, MainActivity::nativeDownloadProgress);
         nativeInit(this, getFilesDir().getAbsolutePath(), density, initialUrl);
+        setContentView(root);
+        applyMaxRefreshRate();
+        root.requestApplyInsets();
+    }
+
+    private void applyMaxRefreshRate() {
+        try {
+            Display display = null;
+            if (Build.VERSION.SDK_INT >= 30) {
+                display = getDisplay();
+            }
+            if (display == null) {
+                display = getWindowManager().getDefaultDisplay();
+            }
+            if (display == null) return;
+            Display.Mode current = display.getMode();
+            int curW = current.getPhysicalWidth();
+            int curH = current.getPhysicalHeight();
+            Display.Mode best = current;
+            float bestHz = current.getRefreshRate();
+            for (Display.Mode m : display.getSupportedModes()) {
+                if (m.getPhysicalWidth() == curW && m.getPhysicalHeight() == curH
+                        && m.getRefreshRate() > bestHz + 0.1f) {
+                    best = m;
+                    bestHz = m.getRefreshRate();
+                }
+            }
+            maxRefreshHz = bestHz;
+            Window w = getWindow();
+            if (w != null) {
+                WindowManager.LayoutParams lp = w.getAttributes();
+                if (lp.preferredDisplayModeId != best.getModeId()
+                        || Math.abs(lp.preferredRefreshRate - bestHz) > 0.1f) {
+                    lp.preferredDisplayModeId = best.getModeId();
+                    lp.preferredRefreshRate = bestHz;
+                    w.setAttributes(lp);
+                }
+            }
+            applySurfaceFrameRate(glSurface);
+        } catch (Throwable t) {
+            Log.w(TAG, "applyMaxRefreshRate failed", t);
+        }
+    }
+
+    private void applySurfaceFrameRate(Surface s) {
+        if (s == null || !s.isValid() || maxRefreshHz <= 0f) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                s.setFrameRate(maxRefreshHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        Surface.CHANGE_FRAME_RATE_ALWAYS);
+            } else if (Build.VERSION.SDK_INT >= 30) {
+                s.setFrameRate(maxRefreshHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private EditText createInlineInput(float d, String hint, int imeAction, int inputType) {
@@ -516,7 +590,22 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (displayManager == null) {
+            displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        }
+        if (displayManager != null) {
+            displayManager.registerDisplayListener(displayListener, main);
+        }
+        applyMaxRefreshRate();
         managedDownloads.start();
+    }
+
+    @Override
+    protected void onPause() {
+        if (displayManager != null) {
+            displayManager.unregisterDisplayListener(displayListener);
+        }
+        super.onPause();
     }
 
     @Override
@@ -560,6 +649,11 @@ public class MainActivity extends Activity {
         incognitoTabs.clear();
         wipeIncognitoProfile();
         blobDownloadViews.clear();
+        suggestSeq.incrementAndGet();
+        if (pendingSuggest != null) {
+            main.removeCallbacks(pendingSuggest);
+            pendingSuggest = null;
+        }
         netPool.shutdownNow();
         super.onDestroy();
     }
@@ -1018,6 +1112,7 @@ public class MainActivity extends Activity {
             if (wv == null) return;
             String js = loadPickerJs();
             if (!js.isEmpty()) {
+                pickingTabId = tabId;
                 wv.evaluateJavascript(js + "\nwindow.__jhPicker && window.__jhPicker.start();", null);
             }
         });
@@ -1044,6 +1139,7 @@ public class MainActivity extends Activity {
             wv.evaluateJavascript("window.__jhPicker ? window.__jhPicker.selector() : ''", val -> {
                 String sel = unquoteJsString(val);
                 wv.evaluateJavascript("window.__jhPicker && window.__jhPicker.stop();", null);
+                if (pickingTabId == tabId) pickingTabId = 0;
                 nativePickerCommitted(sel);
             });
         });
@@ -1051,6 +1147,7 @@ public class MainActivity extends Activity {
 
     public void onStopElementPicker(long tabId) {
         main.post(() -> {
+            if (pickingTabId == tabId) pickingTabId = 0;
             WebView wv = webViews.get(tabId);
             if (wv != null) wv.evaluateJavascript("window.__jhPicker && window.__jhPicker.stop();", null);
         });
@@ -1075,11 +1172,22 @@ public class MainActivity extends Activity {
     }
 
     public void onFetchSuggestions(String query, String engineUrl) {
-        netPool.execute(() -> {
-            try {
-                String body = httpGetString(engineUrl, 4500);
-                if (body != null) nativeSuggestionsLoaded(query, body);
-            } catch (Throwable ignored) {}
+        final long seq = suggestSeq.incrementAndGet();
+        main.post(() -> {
+            if (pendingSuggest != null) main.removeCallbacks(pendingSuggest);
+            pendingSuggest = () -> {
+                if (suggestSeq.get() != seq || netPool.isShutdown()) return;
+                netPool.execute(() -> {
+                    try {
+                        if (suggestSeq.get() != seq) return;
+                        String body = httpGetString(engineUrl, 4500);
+                        if (body != null && suggestSeq.get() == seq) {
+                            nativeSuggestionsLoaded(query, body);
+                        }
+                    } catch (Throwable ignored) {}
+                });
+            };
+            main.postDelayed(pendingSuggest, 180);
         });
     }
 
@@ -1970,6 +2078,7 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 if (req == null || req.getUrl() == null || !req.isForMainFrame()) return false;
                 long tid = binding.tabId > 0 ? binding.tabId : binding.parentTabId;
+                if (tid > 0 && tid == pickingTabId) return true; // Picking an element must never open it
                 Uri u = req.getUrl();
                 String s = u.toString();
                 String scheme = u.getScheme() != null ? u.getScheme().toLowerCase(Locale.ROOT) : "";
@@ -2107,6 +2216,7 @@ public class MainActivity extends Activity {
                     return false;
                 }
                 long parentId = binding.tabId > 0 ? binding.tabId : activeTabId;
+                if (parentId > 0 && parentId == pickingTabId) return false;
                 String from = parentId > 0 ? pageUrls.getOrDefault(parentId, "") : "";
                 // Keep the actual WebView attached to WebViewTransport so window.opener,
                 // postMessage(), BroadcastChannel, and window.close() work for OAuth/SSO popups!

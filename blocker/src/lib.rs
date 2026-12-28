@@ -21,6 +21,85 @@ pub fn compile(lists: &[&str]) -> Vec<u8> {
     Engine::new_with_filter_set(set).serialize()
 }
 
+/// Convert filter lists (EasyList/EasyPrivacy syntax) into Apple WebKit
+/// `WKContentRuleList` JSON chunks (each kept safely under WebKit's per-list
+/// rule limit). Network rules go into native C++ WebKit content blocking;
+/// first-party document loads are exempted at the end of every chunk.
+#[cfg(feature = "content-blocking")]
+pub fn compile_content_blocking(lists: &[&str]) -> Vec<String> {
+    use adblock::content_blocking::{ignore_previous_fp_documents, CbRule, CbType};
+
+    let mut set = FilterSet::new(true);
+    for list in lists {
+        set.add_filter_list(list.to_string(), ParseOptions::default());
+    }
+    let Ok((rules, _used)) = set.into_content_blocking() else {
+        return Vec::new();
+    };
+
+    // Separate blocking rules from ignore-previous-rules exceptions, keeping
+    // only WebKit-safe ASCII rules (non-ASCII triggers fail WKContentRuleListStore).
+    let mut block_rules: Vec<CbRule> = Vec::with_capacity(rules.len());
+    let mut ignore_rules: Vec<CbRule> = Vec::new();
+    for rule in rules {
+        if !rule_is_webkit_safe(&rule) {
+            continue;
+        }
+        if matches!(rule.action.typ, CbType::IgnorePreviousRules) {
+            ignore_rules.push(rule);
+        } else {
+            block_rules.push(rule);
+        }
+    }
+    if block_rules.is_empty() {
+        return Vec::new();
+    }
+
+    // Keep each chunk well below Apple's 150k rule ceiling (and safe for older
+    // WebKit limits) while appending exceptions + first-party document escape.
+    const MAX_TOTAL_PER_LIST: usize = 70_000;
+    let tail_len = ignore_rules.len().min(15_000) + 1;
+    let block_chunk_size = MAX_TOTAL_PER_LIST.saturating_sub(tail_len).max(10_000);
+    let ignore_slice = &ignore_rules[..ignore_rules.len().min(15_000)];
+    let fp_doc = ignore_previous_fp_documents();
+
+    let mut out = Vec::new();
+    for chunk in block_rules.chunks(block_chunk_size) {
+        let mut list: Vec<CbRule> = Vec::with_capacity(chunk.len() + ignore_slice.len() + 1);
+        list.extend_from_slice(chunk);
+        list.extend_from_slice(ignore_slice);
+        list.push(fp_doc.clone());
+        if let Ok(json) = serde_json::to_string(&list) {
+            out.push(json);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "content-blocking")]
+fn rule_is_webkit_safe(rule: &adblock::content_blocking::CbRule) -> bool {
+    let t = &rule.trigger;
+    if t.url_filter.is_empty() || !t.url_filter.is_ascii() {
+        return false;
+    }
+    if let Some(sel) = &rule.action.selector {
+        if sel.is_empty() || !sel.is_ascii() {
+            return false;
+        }
+    }
+    let domains_ok = |opt: &Option<Vec<String>>| {
+        opt.as_ref().is_none_or(|v| {
+            !v.is_empty()
+                && v.iter()
+                    .all(|d| !d.is_empty() && d.is_ascii() && !d.contains(char::is_whitespace))
+        })
+    };
+    domains_ok(&t.if_domain)
+        && domains_ok(&t.unless_domain)
+        && domains_ok(&t.if_top_url)
+        && domains_ok(&t.unless_top_url)
+}
+
 /// adblock-rust drops rules marked `$popup` (pop-up windows only). They name
 /// the networks that redirect tabs, so they become `$document` rules, which
 /// stop whole-page visits and nothing a page loads inside itself. Pop-up
@@ -111,6 +190,24 @@ impl Blocker {
                 .map(|r| engine.check_network_request(&r).should_block())
                 .unwrap_or(false)
         })
+    }
+
+    /// Per-page cosmetic CSS hiding selectors from the loaded filter lists.
+    pub fn hide_css(&self, url: &str) -> String {
+        let Ok(guard) = self.engine.read() else { return String::new() };
+        let Some(engine) = guard.as_ref() else { return String::new() };
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return String::new();
+        }
+        let mut css = String::new();
+        for sel in engine.url_cosmetic_resources(url).hide_selectors {
+            if sel.contains(['{', '}', '<']) || sel.is_empty() {
+                continue;
+            }
+            css.push_str(&sel);
+            css.push_str("{display:none!important}\n");
+        }
+        css
     }
 }
 

@@ -1,6 +1,6 @@
 //! Dark Holo (Android 4.x) OpenGL ES 3.0 UI renderer for Holo Browser v2.0.
 
-#![cfg(target_os = "android")]
+#![cfg(any(target_os = "android", target_os = "ios"))]
 
 use browser_core::player::{format_time_ms, RepeatMode};
 use browser_core::store::DownloadStatus;
@@ -36,7 +36,7 @@ const HOLO_ORANGE: u32 = 0xFFBB33;
 const HOLO_RED: u32 = 0xFF4444;
 
 pub fn draw_frame(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &mut BrowserState,
@@ -99,7 +99,7 @@ fn accent_for(st: &BrowserState) -> u32 {
 }
 
 fn draw_browsing_chrome(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &mut BrowserState,
@@ -144,8 +144,13 @@ fn draw_browsing_chrome(
         draw_x_icon(batch, w - 24.0 * d, bar_cy, 6.5 * d, 2.0 * d, Rgba::hex(TEXT));
     } else {
         // Early-Chrome Omnibox Card (8dp start, 9dp top/bottom, 2dp corners, 1dp border, lock icon inside!)
-        let box_x = 8.0 * d;
-        let box_w = (w - 106.0 * d).max(80.0 * d);
+        let back_w = st.back_btn_width_px();
+        if back_w > 0.0 {
+            let col = if st.can_go_back() { TEXT } else { MUTED };
+            draw_back_arrow(batch, back_w * 0.5 + 2.0 * d, bar_cy, d, Rgba::hex(col));
+        }
+        let box_x = back_w + if back_w > 0.0 { 2.0 * d } else { 8.0 * d };
+        let box_w = (w - 98.0 * d - box_x).max(80.0 * d);
         let box_h = (TOP_BAR_DP - 18.0) * d;
         let box_y = bar_cy - box_h * 0.5;
         let box_fill = if is_incog { HOLO_PRIVATE_BOX } else { PILL };
@@ -258,7 +263,7 @@ fn draw_browsing_chrome(
 }
 
 fn draw_url_edit(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &mut BrowserState,
@@ -324,7 +329,7 @@ fn draw_url_edit(
 }
 
 fn draw_screen_header(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &BrowserState,
@@ -358,7 +363,7 @@ fn draw_screen_header(
 }
 
 fn draw_tabs_screen(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &mut BrowserState,
@@ -460,7 +465,7 @@ fn draw_tabs_screen(
 }
 
 fn draw_bookmarks_screen(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &mut BrowserState,
@@ -494,7 +499,7 @@ fn draw_bookmarks_screen(
 }
 
 fn draw_history_screen(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &mut BrowserState,
@@ -528,7 +533,7 @@ fn draw_history_screen(
 }
 
 fn draw_downloads_screen(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &mut BrowserState,
@@ -658,7 +663,7 @@ fn draw_downloads_screen(
 }
 
 fn draw_adblock_screen(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &mut BrowserState,
@@ -751,7 +756,7 @@ fn draw_adblock_screen(
 }
 
 fn draw_settings_screen(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &mut BrowserState,
@@ -763,7 +768,7 @@ fn draw_settings_screen(
 
     let s = &st.store.settings;
         let upd_sub = if st.update_status.is_empty() {
-            "Holo Browser v2.1.1 · adiirfan/browser-rs".into()
+            "Holo Browser v2.1.8 · adiirfan/browser-rs".into()
         } else {
             st.update_status.clone()
         };
@@ -802,7 +807,7 @@ fn draw_settings_screen(
 }
 
 fn draw_menu_overlay(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &mut BrowserState,
@@ -931,7 +936,7 @@ fn draw_menu_overlay(
 }
 
 fn draw_video_player_hud(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &BrowserState,
@@ -1175,7 +1180,7 @@ fn draw_video_player_hud(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_video_formats_overlay(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &BrowserState,
@@ -1217,7 +1222,7 @@ fn draw_video_formats_overlay(
 }
 
 fn draw_ssl_overlay(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &BrowserState,
@@ -1295,7 +1300,7 @@ fn draw_ssl_overlay(
 }
 
 fn draw_link_context_overlay(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &BrowserState,
@@ -1330,7 +1335,7 @@ fn draw_link_context_overlay(
 }
 
 fn draw_empty_state(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     st: &BrowserState,
@@ -1350,7 +1355,7 @@ fn draw_empty_state(
 }
 
 fn draw_section_hdr(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     y: f32,
@@ -1364,7 +1369,7 @@ fn draw_section_hdr(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_pill_btn(
-    gl: &glow::Context,
+    gl: &browser_platform::GpuCtx,
     r: &mut Renderer,
     batch: &mut Batch,
     x: f32,

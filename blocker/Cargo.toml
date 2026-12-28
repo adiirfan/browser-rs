@@ -12,7 +12,9 @@ crate-type = ["rlib"]
 [features]
 default = []
 legacy-jni = ["dep:jni"]
+content-blocking = ["adblock/content-blocking", "dep:serde_json"]
 
 [dependencies]
 adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 jni = { version = "0.21", optional = true }
+serde_json = { version = "1", optional = true }

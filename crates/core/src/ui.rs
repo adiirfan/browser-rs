@@ -13,6 +13,8 @@ use crate::url::{display_url, extract_host, resolve_input};
 pub const TOP_BAR_DP: f32 = 56.0;
 pub const BOT_BAR_DP: f32 = 48.0;
 pub const HEADER_DP: f32 = 52.0;
+/// Width of the toolbar back button (only shown when `show_back_button` is set).
+pub const BACK_BTN_DP: f32 = 44.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChromeMenuAction {
@@ -312,6 +314,8 @@ pub struct BrowserState {
     pub height: f32,
     pub top_ins: f32,
     pub bot_ins: f32,
+    /// iOS has no system back button, so the toolbar draws its own there.
+    pub show_back_button: bool,
 
     pub scroll_y: f32,
     pub max_scroll: f32,
@@ -350,8 +354,9 @@ impl BrowserState {
             density: 3.0,
             width: 1080.0,
             height: 2160.0,
-            top_ins: 72.0,
-            bot_ins: 120.0,
+            top_ins: 0.0,
+            bot_ins: 0.0,
+            show_back_button: false,
             scroll_y: 0.0,
             max_scroll: 0.0,
             fling_vel: 0.0,
@@ -392,6 +397,11 @@ impl BrowserState {
 
     pub fn top_bar_bottom(&self) -> f32 {
         self.top_ins + TOP_BAR_DP * self.density
+    }
+
+    /// Space taken by the toolbar back button (0 when it is not shown).
+    pub fn back_btn_width_px(&self) -> f32 {
+        if self.show_back_button { BACK_BTN_DP * self.density } else { 0.0 }
     }
 
     pub fn bot_bar_height_px(&self) -> f32 {
@@ -457,8 +467,8 @@ impl BrowserState {
         let saved = self.store.saved_tabs.clone();
         let saved_idx = self.store.saved_active_tab;
         if !saved.is_empty() {
-            for st in saved {
-                let id = self.alloc_tab_id();
+            let ids: Vec<u64> = saved.iter().map(|_| self.alloc_tab_id()).collect();
+            for (st, &id) in saved.into_iter().zip(&ids) {
                 self.tabs.push(Tab {
                     id,
                     url: st.url,
@@ -470,7 +480,7 @@ impl BrowserState {
                     can_forward: false,
                     incognito: false,
                     desktop_mode: st.desktop_mode,
-                    opener_tab_id: None,
+                    opener_tab_id: st.opener.and_then(|i| ids.get(i).copied()),
                     blocked_count: 0,
                     ssl: None,
                     thumb_gen: 0,
@@ -1237,6 +1247,7 @@ impl BrowserState {
             &self.store.settings.homepage,
         );
         self.close_url_edit();
+        self.end_element_picker();
         if let Some(tab) = self.active_mut() {
             let id = tab.id;
             let was_loaded = tab.loaded;
@@ -1410,6 +1421,13 @@ impl BrowserState {
             self.toast("Element picker active");
         }
         self.sync_webview_layout();
+    }
+
+    /// The picker blocks page loads while it is on, so end it before loading anything the user asked for.
+    fn end_element_picker(&mut self) {
+        if matches!(self.bottom_mode, BottomMode::ElementPicker { .. }) {
+            self.exit_special_bottom_mode();
+        }
     }
 
     pub fn exit_special_bottom_mode(&mut self) {
@@ -1697,6 +1715,8 @@ impl BrowserState {
     }
 
     pub fn save_session_snapshot(&mut self) {
+        // Private tabs are not saved, so positions count only the tabs that are
+        let saved_ids: Vec<u64> = self.tabs.iter().filter(|t| !t.incognito).map(|t| t.id).collect();
         let mut saved = Vec::new();
         let mut active_saved = 0usize;
         for (i, t) in self.tabs.iter().enumerate() {
@@ -1708,12 +1728,26 @@ impl BrowserState {
                     url: t.url.clone(),
                     title: t.title.clone(),
                     desktop_mode: t.desktop_mode,
+                    opener: t.opener_tab_id.and_then(|op| saved_ids.iter().position(|id| *id == op)),
                 });
             }
         }
         self.store.saved_tabs = saved;
         self.store.saved_active_tab = active_saved;
         self.cmds.push(AppCmd::SaveStore);
+    }
+
+    /// Whether back does anything on the browsing screen; mirrors `handle_back`.
+    pub fn can_go_back(&self) -> bool {
+        if self.bottom_mode != BottomMode::Nav {
+            return true;
+        }
+        self.active().is_some_and(|tab| {
+            tab.can_back
+                || tab
+                    .opener_tab_id
+                    .is_some_and(|op| op != tab.id && self.tabs.iter().any(|t| t.id == op))
+        })
     }
 
     pub fn handle_back(&mut self) {
@@ -2149,15 +2183,20 @@ impl BrowserState {
                 }
                 return;
             }
-            // Early-Chrome toolbar: [Omnibox (Lock icon on left | URL text)] [Tabs 48dp] [⋮ 48dp]
-            if x >= w - 48.0 * d {
+            // Early-Chrome toolbar: [Back 44dp, iOS only] [Omnibox (Lock icon on left | URL text)] [Tabs 48dp] [⋮ 48dp]
+            let back_w = self.back_btn_width_px();
+            if x < back_w {
+                if self.can_go_back() {
+                    self.handle_back();
+                }
+            } else if x >= w - 48.0 * d {
                 self.scroll_y = 0.0;
                 self.fling_vel = 0.0;
                 self.overlay = Overlay::Menu;
                 self.sync_webview_layout();
             } else if x >= w - 96.0 * d {
                 self.open_screen(Screen::Tabs);
-            } else if x < 46.0 * d {
+            } else if x < back_w + 46.0 * d {
                 self.overlay = Overlay::SslInfo;
                 self.sync_webview_layout();
             } else {
@@ -2692,6 +2731,7 @@ impl BrowserState {
                         match slot {
                             0 => {
                                 if tab.can_forward {
+                                    self.end_element_picker();
                                     self.cmds.push(AppCmd::GoForward(tab.id));
                                 }
                             }
@@ -2706,6 +2746,7 @@ impl BrowserState {
                                 if tab.loading {
                                     self.cmds.push(AppCmd::StopLoading(tab.id));
                                 } else {
+                                    self.end_element_picker();
                                     self.cmds.push(AppCmd::Reload(tab.id));
                                 }
                             }
@@ -2898,6 +2939,7 @@ impl BrowserState {
             ChromeMenuAction::FindInPage => self.enter_find_in_page(),
             ChromeMenuAction::HidePageElement => self.enter_element_picker(),
             ChromeMenuAction::DesktopSite => {
+                self.end_element_picker();
                 if let Some(tab) = self.active_mut() {
                     tab.desktop_mode = !tab.desktop_mode;
                     let enabled = tab.desktop_mode;
@@ -3051,6 +3093,36 @@ mod tests {
     }
 
     #[test]
+    fn loading_a_page_ends_the_element_picker_first() {
+        // The picker blocks page loads, so it must be stopped before the user's own load
+        let actions: [fn(&mut BrowserState); 3] = [
+            |st| st.navigate_active("https://other.example.com"),
+            |st| st.exec_chrome_menu_action(ChromeMenuAction::DesktopSite),
+            |st| {
+                // Reload: third button in the menu's top row
+                st.overlay = Overlay::Menu;
+                let (x, y) = (st.width - 30.0 * st.density, st.top_ins + 20.0 * st.density);
+                tap(st, x, y);
+            },
+        ];
+        for act in actions {
+            let mut st = BrowserState::new(BrowserStore::default());
+            st.bootstrap_initial_tabs(Some("https://news.example.com/home".into()));
+            let id = st.active().unwrap().id;
+            st.on_page_progress(id, 100);
+            st.enter_element_picker();
+            st.cmds.clear();
+            act(&mut st);
+            assert_eq!(st.bottom_mode, BottomMode::Nav);
+            let stop = st.cmds.iter().position(|c| matches!(c, AppCmd::StopElementPicker(_)));
+            let load = st.cmds.iter().position(|c| {
+                matches!(c, AppCmd::LoadUrl { .. } | AppCmd::Reload(_) | AppCmd::SetDesktopMode { .. })
+            });
+            assert!(stop.is_some() && load.is_some() && stop < load, "{:?}", st.cmds);
+        }
+    }
+
+    #[test]
     fn torrent_stats_and_magnet_routing() {
         let mut st = BrowserState::new(BrowserStore::default());
         st.bootstrap_initial_tabs(None);
@@ -3091,8 +3163,8 @@ mod tests {
     fn restored_background_tabs_are_lazy_loaded() {
         let mut store = BrowserStore::default();
         store.saved_tabs = vec![
-            SavedTab { url: "https://example.com/video.mp4".into(), title: "Video".into(), desktop_mode: false },
-            SavedTab { url: "https://example.org".into(), title: "Active".into(), desktop_mode: false },
+            SavedTab { url: "https://example.com/video.mp4".into(), title: "Video".into(), desktop_mode: false, opener: None },
+            SavedTab { url: "https://example.org".into(), title: "Active".into(), desktop_mode: false, opener: None },
         ];
         store.saved_active_tab = 1;
         let mut st = BrowserState::new(store);
@@ -3193,6 +3265,91 @@ mod tests {
         let tid = st.active().unwrap().id;
         st.on_sniffed_stream(tid, "https://cdn.example.com/master.m3u8".into());
         assert!(st.chrome_menu_items().contains(&ChromeMenuAction::WatchInHoloPlayer));
+    }
+
+    fn tap(st: &mut BrowserState, x: f32, y: f32) {
+        st.on_touch(0, x, y, 0);
+        st.on_touch(2, x, y, 0);
+    }
+
+    #[test]
+    fn toolbar_back_button_goes_back_when_there_is_history() {
+        let mut st = BrowserState::new(BrowserStore::default());
+        st.show_back_button = true;
+        st.bootstrap_initial_tabs(Some("https://example.com/".into()));
+        let tab_id = st.active().unwrap().id;
+        let (x, y) = (22.0 * st.density, st.top_ins + TOP_BAR_DP * st.density * 0.5);
+
+        // Nothing to go back to yet: button is greyed out and does nothing
+        st.cmds.clear();
+        assert!(!st.can_go_back());
+        tap(&mut st, x, y);
+        assert!(st.cmds.is_empty());
+        assert_eq!(st.overlay, Overlay::None);
+
+        st.on_history_updated(tab_id, "https://example.com/page".into(), true, false);
+        st.cmds.clear();
+        assert!(st.can_go_back());
+        tap(&mut st, x, y);
+        assert!(st.cmds.iter().any(|c| matches!(c, AppCmd::GoBack(id) if *id == tab_id)));
+
+        // The site info icon still works, just moved right of the back button
+        let info_x = x + BACK_BTN_DP * st.density;
+        tap(&mut st, info_x, y);
+        assert_eq!(st.overlay, Overlay::SslInfo);
+    }
+
+    #[test]
+    fn toolbar_back_button_closes_child_tab() {
+        let mut st = BrowserState::new(BrowserStore::default());
+        st.show_back_button = true;
+        st.bootstrap_initial_tabs(Some("https://origin.example.com".into()));
+        let origin_id = st.active().unwrap().id;
+        st.open_child_tab(origin_id, "https://child.example.com".into());
+        assert!(st.can_go_back());
+        let (x, y) = (22.0 * st.density, st.top_ins + TOP_BAR_DP * st.density * 0.5);
+        tap(&mut st, x, y);
+        assert_eq!(st.tabs.len(), 1);
+        assert_eq!(st.active().unwrap().id, origin_id);
+        assert!(!st.can_go_back());
+    }
+
+    #[test]
+    fn back_closes_child_tab_after_app_restart() {
+        let mut st = BrowserState::new(BrowserStore::default());
+        // A private tab in front shifts positions, since private tabs are never saved
+        st.open_new_tab("https://private.example.com".into(), true);
+        st.open_new_tab("https://origin.example.com".into(), false);
+        let origin_id = st.active().unwrap().id;
+        st.open_child_tab(origin_id, "https://child.example.com".into());
+
+        // Save to disk format and start again
+        let json = serde_json::to_string(&st.store).unwrap();
+        let mut st = BrowserState::new(serde_json::from_str(&json).unwrap());
+        st.bootstrap_initial_tabs(None);
+        assert_eq!(st.tabs.len(), 2);
+        assert_eq!(st.active().unwrap().url, "https://child.example.com");
+
+        assert!(st.can_go_back());
+        st.handle_back();
+        assert_eq!(st.tabs.len(), 1);
+        assert_eq!(st.active().unwrap().url, "https://origin.example.com");
+    }
+
+    #[test]
+    fn tabs_saved_by_older_versions_still_load() {
+        let t: SavedTab =
+            serde_json::from_str(r#"{"url":"https://a.com","title":"A","desktop_mode":false}"#).unwrap();
+        assert_eq!(t.url, "https://a.com");
+    }
+
+    #[test]
+    fn toolbar_is_unchanged_without_back_button() {
+        let mut st = BrowserState::new(BrowserStore::default());
+        st.bootstrap_initial_tabs(Some("https://example.com/".into()));
+        let (x, y) = (22.0 * st.density, st.top_ins + TOP_BAR_DP * st.density * 0.5);
+        tap(&mut st, x, y);
+        assert_eq!(st.overlay, Overlay::SslInfo);
     }
 
     #[test]

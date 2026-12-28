@@ -20,3 +20,6 @@
 /app/src/main/assets/ytdlp/
 /torrent/target/
 /app/src/main/assets/licenses.html
+
+# Ad lists compiled for the iOS bundle (blocker: compile_lists --cb-dir)
+/ios/prebuilt/

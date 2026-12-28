@@ -3,6 +3,7 @@
 #![cfg(target_os = "android")]
 
 mod draw_ui;
+mod vsync;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ use crate::draw_ui::THUMB_PX;
 
 static ADBLOCK_ON: AtomicBool = AtomicBool::new(true);
 static POPUPS_ON: AtomicBool = AtomicBool::new(true);
+static WANT_VSYNC: AtomicBool = AtomicBool::new(false);
 static DATA_DIR: OnceLock<Mutex<PathBuf>> = OnceLock::new();
 
 fn now_ms() -> u64 {
@@ -114,6 +116,7 @@ enum Msg {
     TryTakeoverFullscreen(u64),
     WebFullscreenEntered { tab_id: u64, title: String, brightness: f32, volume: f32 },
     WebFullscreenExited,
+    Vsync,
 }
 
 struct Engine {
@@ -153,6 +156,8 @@ fn ensure_engine(vm: JavaVM) {
 }
 
 fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -8) };
+    let native_vsync = vsync::start(&WANT_VSYNC, |_| send(Msg::Vsync));
     let mut data_dir = PathBuf::from("/data/local/tmp");
     let mut activity: Option<Global<JObject<'static>>> = None;
 
@@ -172,16 +177,26 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
     let mut batch = Batch::new();
 
     let mut state = BrowserState::new(BrowserStore::default());
+    let mut last_insets: Option<(f32, f32)> = None;
     let mut pending_thumbs: HashMap<String, Vec<u8>> = HashMap::new();
     let mut dirty = false;
 
     loop {
         let fling = state.needs_scroll_frame();
+        if fling && native_vsync {
+            WANT_VSYNC.store(true, Ordering::Release);
+            vsync::request();
+        } else {
+            WANT_VSYNC.store(false, Ordering::Release);
+        }
+        let mut vsync_tick = false;
         let msgs: Vec<Msg> = {
             let (lock, cv) = &*queue;
             let mut q = lock.lock().unwrap();
-            if q.is_empty() && !dirty && !fling {
-                let wait_ms = if state.screen == Screen::VideoPlayer || state.toast.is_some() {
+            if q.is_empty() && !dirty && (!fling || native_vsync) {
+                let wait_ms = if fling && native_vsync {
+                    16
+                } else if state.screen == Screen::VideoPlayer || state.toast.is_some() {
                     200
                 } else {
                     1000
@@ -218,6 +233,10 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
 
                     state = BrowserState::new(store);
                     state.density = density.max(1.0);
+                    if let Some((top, bottom)) = last_insets {
+                        state.top_ins = top;
+                        state.bot_ins = bottom;
+                    }
                     state.blocklist_ready = loaded;
                     state.bootstrap_initial_tabs(initial_url);
 
@@ -246,7 +265,8 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                                         image_atlas_max_h: 2048,
                                         glyph_atlas: (1024, 1024),
                                     };
-                                    let r = Renderer::new(g.gl(), cfg);
+                                    let mut r = Renderer::new(g.gl(), cfg);
+                                    r.load_fonts();
                                     let vp = VideoPass::new(g.gl());
                                     let oes_id = vp.tex_id() as i32;
                                     let (w, h) = g.size();
@@ -296,6 +316,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     }
                 }
                 Msg::Insets { top, bottom } => {
+                    last_insets = Some((top, bottom));
                     state.top_ins = top;
                     state.bot_ins = bottom;
                     state.sync_webview_layout();
@@ -510,6 +531,9 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     state.on_web_fullscreen_exited();
                     dirty = true;
                 }
+                Msg::Vsync => {
+                    vsync_tick = true;
+                }
             }
         }
 
@@ -523,7 +547,7 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
         if state.screen == Screen::VideoPlayer && state.player.tick_timers() {
             dirty = true;
         }
-        if state.needs_scroll_frame() {
+        if state.needs_scroll_frame() && (vsync_tick || !native_vsync) {
             state.step_scroll();
             dirty = true;
         }

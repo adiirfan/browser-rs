@@ -138,6 +138,8 @@
   let box = null;
   // A clear sheet over the whole page while picking: every tap lands on it,
   // even over frames from other sites that would otherwise take the tap.
+  // Ads often use the highest z-index there is, so the sheet has to match it;
+  // on a tie the one added last wins, and the sheet goes in after the page.
   let catcher = null;
 
   function under(x, y) {
@@ -180,16 +182,36 @@
   }
 
   const swallow = e => e.stopImmediatePropagation();
-  function onClick(e) {
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    const el = under(e.clientX, e.clientY);
+  function pickAt(x, y) {
+    const el = under(x, y);
     if (el && el.nodeType === 1 && el.id !== BOX_ID && el.id !== CATCH_ID && el !== document.documentElement) {
       smallerStack = [];
       chose(el === document.body ? null : el);
     }
   }
-  const SWALLOWED = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'dblclick', 'auxclick', 'contextmenu'];
+  function onClick(e) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    pickAt(e.clientX, e.clientY);
+  }
+  // Fingers pick on touchend, not on the click that follows: iOS sends no click
+  // to a plain sheet like ours, and may give it to a link or ad below instead.
+  // Cancelling the touchend stops that click from being made at all.
+  let touch = null;
+  function onTouchStart(e) {
+    e.stopImmediatePropagation();
+    const t = e.touches.length === 1 ? e.touches[0] : null;
+    touch = t && { x: t.clientX, y: t.clientY };
+  }
+  function onTouchEnd(e) {
+    e.stopImmediatePropagation();
+    const t = e.changedTouches[0];
+    const tap = touch && t && Math.hypot(t.clientX - touch.x, t.clientY - touch.y) < 12;
+    touch = null;
+    if (e.cancelable) e.preventDefault();
+    if (tap) pickAt(t.clientX, t.clientY);
+  }
+  const SWALLOWED = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'dblclick', 'auxclick', 'contextmenu'];
 
   window.__jhPicker = {
     selectorFor,
@@ -209,10 +231,12 @@
       catcher = document.createElement('div');
       catcher.id = CATCH_ID;
       catcher.style.cssText =
-        'position:fixed;left:0;top:0;right:0;bottom:0;display:block;z-index:2147483646;' +
-        'background:transparent;margin:0;padding:0;border:0';
+        'position:fixed;left:0;top:0;right:0;bottom:0;display:block;z-index:2147483647;' +
+        'background:transparent;margin:0;padding:0;border:0;cursor:pointer';
       document.documentElement.appendChild(catcher);
       window.addEventListener('click', onClick, true);
+      window.addEventListener('touchstart', onTouchStart, true);
+      window.addEventListener('touchend', onTouchEnd, { capture: true, passive: false });
       SWALLOWED.forEach(t => window.addEventListener(t, swallow, true));
       window.addEventListener('scroll', draw, true);
       window.addEventListener('resize', draw, true);
@@ -237,6 +261,9 @@
       if (!active) return;
       active = false;
       window.removeEventListener('click', onClick, true);
+      window.removeEventListener('touchstart', onTouchStart, true);
+      window.removeEventListener('touchend', onTouchEnd, true);
+      touch = null;
       SWALLOWED.forEach(t => window.removeEventListener(t, swallow, true));
       window.removeEventListener('scroll', draw, true);
       window.removeEventListener('resize', draw, true);

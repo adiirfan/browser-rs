@@ -161,6 +161,9 @@ pub struct SavedTab {
     pub url: String,
     pub title: String,
     pub desktop_mode: bool,
+    /// Position in `saved_tabs` of the tab that opened this one, so back still returns there after a restart.
+    #[serde(default)]
+    pub opener: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
